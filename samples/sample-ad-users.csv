@@ -1,0 +1,4 @@
+SamAccountName,UserPrincipalName,DisplayName,Title,Department,Email,Phone,Extension,Office,Manager,Enabled
+mgarcia,mgarcia@example.gov,Maria Garcia,Administrative Assistant,Administration,mgarcia@example.gov,(555) 010-1000,101,Floor 1,Jordan Bennett,True
+rpatel,rpatel@example.gov,Riya Patel,Deputy Clerk,Clerk,rpatel@example.gov,(555) 010-1000,102,Floor 1,Jordan Bennett,True
+gturner,gturner@example.gov,Greg Turner,Project Engineer,Public Works,gturner@example.gov,(555) 010-1000,205,Floor 2,Jordan Bennett,True

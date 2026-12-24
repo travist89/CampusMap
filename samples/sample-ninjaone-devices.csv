@@ -1,0 +1,4 @@
+System Name,Last LoggedIn User,Status,Role,Manufacturer,Model,Serial Number,OS,IP Address,Processor,RAM,Location,Last Contact
+WS-101,CORP\mgarcia,Online,Windows Desktop,Dell Inc.,OptiPlex 7010 SFF,EXAMPLE-001,Windows 11 Pro 24H2,192.0.2.101,Intel Core i5-13500,16 GB,HQ,2026-01-15 10:00
+WS-102,CORP\rpatel,Online,Windows Desktop,Dell Inc.,OptiPlex 7010 SFF,EXAMPLE-002,Windows 11 Pro 24H2,192.0.2.102,Intel Core i5-13500,16 GB,HQ,2026-01-15 10:00
+WS-201,CORP\gturner,Online,Windows Laptop,Dell Inc.,Latitude 5540,EXAMPLE-003,Windows 11 Pro 24H2,192.0.2.201,Intel Core i7-1365U,32 GB,ANNEX,2026-01-15 10:00

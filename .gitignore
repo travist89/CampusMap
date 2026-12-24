@@ -1,0 +1,30 @@
+# ============================================================
+# SENSITIVE RUNTIME DATA — NEVER COMMIT TO GIT
+# Contains live NinjaOne device inventories, IPs, MACs, serials,
+# Active Directory users, NinjaOne API credentials, internal
+# building layouts, and floor plan images.
+# ============================================================
+data/
+ad-users.json
+*backup*.json
+*.env
+.env*
+
+# Prevent accidental commits of exported CSVs anywhere outside samples/
+*.csv
+!samples/*.csv
+
+# .NET build outputs & local machine paths
+bin/
+obj/
+*.user
+*.suo
+*.cache
+
+# IDE & OS clutter
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,506 @@
+using System.Text.Json;
+using CampusMap.Models;
+
+namespace CampusMap.Services;
+
+public class DataStore
+{
+    private readonly string _dataDir;
+    private readonly string _uploadsDir;
+    private readonly string _campusPath;
+    private readonly string _ninjaPath;
+    private readonly string _adPath;
+    private readonly string _configPath;
+    private readonly SemaphoreSlim _lock = new(1, 1);
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true
+    };
+
+    public string UploadsDir => _uploadsDir;
+
+    public DataStore(string contentRoot)
+    {
+        _dataDir = Path.Combine(contentRoot, "data");
+        _uploadsDir = Path.Combine(_dataDir, "uploads");
+        _campusPath = Path.Combine(_dataDir, "campus.json");
+        _ninjaPath = Path.Combine(_dataDir, "ninja-devices.json");
+        _adPath = Path.Combine(_dataDir, "ad-users.json");
+        _configPath = Path.Combine(_dataDir, "ninja-config.json");
+
+        Directory.CreateDirectory(_dataDir);
+        Directory.CreateDirectory(_uploadsDir);
+
+        EnsureSeeded();
+    }
+
+    private void EnsureSeeded()
+    {
+        if (!File.Exists(_campusPath))
+        {
+            WriteJsonSync(_campusPath, CreateDefaultCampus());
+        }
+        if (!File.Exists(_ninjaPath))
+        {
+            WriteJsonSync(_ninjaPath, new List<NinjaDevice>());
+        }
+        if (!File.Exists(_adPath))
+        {
+            WriteJsonSync(_adPath, new List<AdUser>());
+        }
+        if (!File.Exists(_configPath))
+        {
+            WriteJsonSync(_configPath, new NinjaApiConfig());
+        }
+    }
+
+    public async Task<DirectorySnapshot> GetSnapshotAsync()
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var campus = ReadJsonSync<CampusData>(_campusPath) ?? CreateDefaultCampus();
+            var ninja = ReadJsonSync<List<NinjaDevice>>(_ninjaPath) ?? [];
+            var ad = ReadJsonSync<List<AdUser>>(_adPath) ?? [];
+            var cfg = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
+
+            return new DirectorySnapshot
+            {
+                Campus = campus,
+                NinjaDevices = ninja,
+                AdUsers = ad,
+                NinjaConfig = ToSafeDto(cfg),
+                NinjaUpdatedAtUtc = File.Exists(_ninjaPath) ? File.GetLastWriteTimeUtc(_ninjaPath) : null,
+                AdUpdatedAtUtc = File.Exists(_adPath) ? File.GetLastWriteTimeUtc(_adPath) : null
+            };
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task<CampusData> SaveCampusAsync(CampusData campus)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            campus.UpdatedAtUtc = DateTime.UtcNow;
+            WriteJsonSync(_campusPath, campus);
+            return campus;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task<ImportResult> UpsertNinjaDevicesAsync(
+        List<NinjaDevice> incoming,
+        bool replaceAll,
+        bool autoPlaceByLocation,
+        List<string> headers,
+        List<string> warnings)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var existing = replaceAll ? [] : (ReadJsonSync<List<NinjaDevice>>(_ninjaPath) ?? []);
+            var map = new Dictionary<string, NinjaDevice>(StringComparer.OrdinalIgnoreCase);
+            foreach (var d in existing)
+            {
+                var key = MakeDeviceKey(d);
+                if (!string.IsNullOrWhiteSpace(key)) map[key] = d;
+            }
+
+            int imported = 0, updated = 0;
+            foreach (var dev in incoming)
+            {
+                var key = MakeDeviceKey(dev);
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                if (map.ContainsKey(key)) updated++;
+                else imported++;
+                map[key] = dev;
+            }
+
+            var merged = map.Values
+                .OrderBy(d => d.LocationTag, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(d => d.Hostname, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            WriteJsonSync(_ninjaPath, merged);
+
+            int autoPlaced = 0;
+            if (autoPlaceByLocation)
+            {
+                var campus = ReadJsonSync<CampusData>(_campusPath) ?? CreateDefaultCampus();
+                autoPlaced = AutoPlaceDevicesByLocation(campus, merged, clearExisting: replaceAll);
+                campus.UpdatedAtUtc = DateTime.UtcNow;
+                WriteJsonSync(_campusPath, campus);
+            }
+
+            return new ImportResult
+            {
+                ImportedCount = imported,
+                UpdatedCount = updated,
+                TotalCount = merged.Count,
+                AutoPlacedCount = autoPlaced,
+                DetectedColumns = headers,
+                Warnings = warnings
+            };
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    private static string MakeDeviceKey(NinjaDevice d)
+    {
+        // Merge devices by normalized hostname (case-insensitive).
+        return d.Hostname?.Trim() ?? "";
+    }
+
+    public static int AutoPlaceDevicesByLocation(CampusData campus, List<NinjaDevice> devices, bool clearExisting)
+    {
+        if (clearExisting)
+        {
+            foreach (var b in campus.Buildings)
+                foreach (var f in b.Floors)
+                    f.Stations.Clear();
+        }
+
+        // Track already-placed hostnames across all buildings
+        var placedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in campus.Buildings)
+        {
+            foreach (var f in b.Floors)
+            {
+                foreach (var st in f.Stations)
+                {
+                    if (!string.IsNullOrWhiteSpace(st.Hostname))
+                        placedHosts.Add(st.Hostname.Trim());
+                }
+            }
+        }
+
+        // Map Ninja Location -> Building
+        var bldgByLoc = new Dictionary<string, Building>(StringComparer.OrdinalIgnoreCase);
+        foreach (var b in campus.Buildings)
+        {
+            if (!string.IsNullOrWhiteSpace(b.NinjaLocation))
+                bldgByLoc[b.NinjaLocation.Trim()] = b;
+            if (!string.IsNullOrWhiteSpace(b.Code) && !bldgByLoc.ContainsKey(b.Code.Trim()))
+                bldgByLoc[b.Code.Trim()] = b;
+        }
+
+        // Group newly-eligible workstation/agent devices by matched building
+        var toPlaceByBldg = new Dictionary<string, List<NinjaDevice>>();
+        foreach (var dev in devices)
+        {
+            if (string.IsNullOrWhiteSpace(dev.Hostname)) continue;
+            if (placedHosts.Contains(dev.Hostname)) continue;
+
+            // Only auto-place Agent workstations (Desktops, Laptops, Servers) whose Location maps to a building.
+            // Mobile devices (iPads/iPhones/Android), IT Storage, and Unknown stay tidy in the Unassigned tray!
+            if (!string.Equals(dev.AgentType, "Agent", StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrWhiteSpace(dev.LocationTag)) continue;
+
+            if (!bldgByLoc.TryGetValue(dev.LocationTag.Trim(), out var targetBldg)) continue;
+
+            if (!toPlaceByBldg.TryGetValue(targetBldg.Id, out var list))
+            {
+                list = [];
+                toPlaceByBldg[targetBldg.Id] = list;
+            }
+            list.Add(dev);
+            placedHosts.Add(dev.Hostname);
+        }
+
+        int totalPlaced = 0;
+
+        foreach (var b in campus.Buildings)
+        {
+            if (!toPlaceByBldg.TryGetValue(b.Id, out var batch) || batch.Count == 0) continue;
+            var floor = b.Floors.OrderBy(f => f.Level).FirstOrDefault();
+            if (floor == null) continue;
+
+            // Sort cleanly: fixed desktops/workstations first, then laptops
+            var ordered = batch
+                .OrderBy(d => d.DeviceType.Contains("Laptop", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .ThenBy(d => d.Hostname, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            double usableW = Math.Max(8, b.WidthMeters - 4.0);
+            double usableD = Math.Max(6, b.DepthMeters - 4.0);
+            int existingCount = floor.Stations.Count;
+            int totalSlots = existingCount + ordered.Count;
+
+            int cols = Math.Max(2, (int)Math.Ceiling(Math.Sqrt(totalSlots * (usableW / usableD))));
+            int rows = Math.Max(1, (int)Math.Ceiling((double)totalSlots / cols));
+
+            double stepX = cols > 1 ? usableW / (cols - 1) : 0;
+            double stepY = rows > 1 ? usableD / (rows - 1) : 0;
+            double startX = -usableW / 2.0;
+            double startY = usableD / 2.0;
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var dev = ordered[i];
+                int slot = existingCount + i;
+                int c = slot % cols;
+                int r = slot / cols;
+
+                double x = Math.Round((cols > 1 ? startX + c * stepX : 0) * 2) / 2.0;
+                double y = Math.Round((rows > 1 ? startY - r * stepY : 0) * 2) / 2.0;
+
+                string kind = dev.DeviceType.Contains("Laptop", StringComparison.OrdinalIgnoreCase)
+                    ? "laptop"
+                    : "workstation";
+
+                floor.Stations.Add(new Station
+                {
+                    Id = "st-" + Guid.NewGuid().ToString("N")[..8],
+                    Label = !string.IsNullOrWhiteSpace(dev.DisplayName) ? dev.DisplayName : dev.Hostname,
+                    Kind = kind,
+                    X = x,
+                    Y = y,
+                    Hostname = dev.Hostname,
+                    Notes = ""
+                });
+                totalPlaced++;
+            }
+        }
+
+        return totalPlaced;
+    }
+
+    public async Task<ImportResult> UpsertAdUsersAsync(List<AdUser> incoming, bool replaceAll, List<string> headers, List<string> warnings)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var existing = replaceAll ? [] : (ReadJsonSync<List<AdUser>>(_adPath) ?? []);
+            var map = new Dictionary<string, AdUser>(StringComparer.OrdinalIgnoreCase);
+            foreach (var u in existing)
+            {
+                var key = !string.IsNullOrWhiteSpace(u.SamAccountName) ? u.SamAccountName : u.DisplayName;
+                if (!string.IsNullOrWhiteSpace(key)) map[key] = u;
+            }
+
+            int imported = 0, updated = 0;
+            foreach (var u in incoming)
+            {
+                var key = !string.IsNullOrWhiteSpace(u.SamAccountName) ? u.SamAccountName : u.DisplayName;
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                if (map.ContainsKey(key)) updated++;
+                else imported++;
+                map[key] = u;
+            }
+
+            var merged = map.Values.OrderBy(u => u.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+            WriteJsonSync(_adPath, merged);
+
+            return new ImportResult
+            {
+                ImportedCount = imported,
+                UpdatedCount = updated,
+                TotalCount = merged.Count,
+                DetectedColumns = headers,
+                Warnings = warnings
+            };
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task<NinjaApiConfig> GetNinjaConfigInternalAsync()
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            return ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task<NinjaApiConfigDto> SaveNinjaConfigAsync(NinjaApiConfigDto incoming)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var current = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
+            current.BaseUrl = string.IsNullOrWhiteSpace(incoming.BaseUrl) ? "https://app.ninjarmm.com" : incoming.BaseUrl.Trim().TrimEnd('/');
+            current.ClientId = incoming.ClientId?.Trim() ?? "";
+            current.Scope = string.IsNullOrWhiteSpace(incoming.Scope) ? "monitoring" : incoming.Scope.Trim();
+            if (!string.IsNullOrWhiteSpace(incoming.ClientSecret))
+            {
+                current.ClientSecret = incoming.ClientSecret.Trim();
+            }
+            WriteJsonSync(_configPath, current);
+            return ToSafeDto(current);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task UpdateNinjaSyncStampAsync(int deviceCount)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var current = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
+            current.LastSyncedUtc = DateTime.UtcNow;
+            current.LastDeviceCount = deviceCount;
+            WriteJsonSync(_configPath, current);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task RestoreSnapshotAsync(DirectorySnapshot snapshot)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            if (snapshot.Campus != null) WriteJsonSync(_campusPath, snapshot.Campus);
+            if (snapshot.NinjaDevices != null) WriteJsonSync(_ninjaPath, snapshot.NinjaDevices);
+            if (snapshot.AdUsers != null) WriteJsonSync(_adPath, snapshot.AdUsers);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task ResetCampusShellsAsync()
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            WriteJsonSync(_campusPath, CreateDefaultCampus());
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task ClearStationsOnlyAsync()
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var campus = ReadJsonSync<CampusData>(_campusPath) ?? CreateDefaultCampus();
+            foreach (var b in campus.Buildings)
+                foreach (var f in b.Floors)
+                    f.Stations.Clear();
+            campus.UpdatedAtUtc = DateTime.UtcNow;
+            WriteJsonSync(_campusPath, campus);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    private static NinjaApiConfigDto ToSafeDto(NinjaApiConfig c) => new()
+    {
+        BaseUrl = c.BaseUrl,
+        ClientId = c.ClientId,
+        HasClientSecret = !string.IsNullOrWhiteSpace(c.ClientSecret),
+        Scope = c.Scope,
+        LastSyncedUtc = c.LastSyncedUtc,
+        LastDeviceCount = c.LastDeviceCount
+    };
+
+    private static T? ReadJsonSync<T>(string path)
+    {
+        if (!File.Exists(path)) return default;
+        var text = File.ReadAllText(path);
+        return JsonSerializer.Deserialize<T>(text, JsonOpts);
+    }
+
+    private static void WriteJsonSync<T>(string path, T value)
+    {
+        var tmp = path + ".tmp";
+        var json = JsonSerializer.Serialize(value, JsonOpts);
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    private static List<Wall> BoxWalls(string prefix, double w, double d)
+    {
+        double hw = w / 2.0, hd = d / 2.0;
+        return
+        [
+            new() { Id = $"{prefix}-n", X1 = -hw, Y1 = hd, X2 = hw, Y2 = hd, Thickness = 0.24, Height = 2.7, Kind = "exterior" },
+            new() { Id = $"{prefix}-s", X1 = -hw, Y1 = -hd, X2 = hw, Y2 = -hd, Thickness = 0.24, Height = 2.7, Kind = "exterior" },
+            new() { Id = $"{prefix}-w", X1 = -hw, Y1 = -hd, X2 = -hw, Y2 = hd, Thickness = 0.24, Height = 2.7, Kind = "exterior" },
+            new() { Id = $"{prefix}-e", X1 = hw, Y1 = -hd, X2 = hw, Y2 = hd, Thickness = 0.24, Height = 2.7, Kind = "exterior" },
+        ];
+    }
+
+    public static CampusData CreateDefaultCampus() => new()
+    {
+        OrganizationName = "My Organization",
+        DefaultCenter = new(-104.9903, 39.7392),
+        DefaultZoom = 15.0,
+        Buildings =
+        [
+            new Building
+            {
+                Id = "bldg-hq",
+                Name = "Main Office",
+                Code = "HQ",
+                NinjaLocation = "HQ",
+                Address = "100 Main St",
+                Department = "Administration & Operations",
+                Color = "#2563eb",
+                Notes = "Use 'Locate' in Building Settings to snap to your real street address, then 'Align Roof' to match the satellite footprint.",
+                Origin = new(-104.9903, 39.7392),
+                WidthMeters = 36,
+                DepthMeters = 24,
+                BearingDeg = 0,
+                FloorHeightMeters = 3.8,
+                Floors =
+                [
+                    new Floor { Id = "hq-f1", Level = 1, Name = "Floor 1", ShortLabel = "1F", Walls = BoxWalls("hq1", 36, 24) },
+                    new Floor { Id = "hq-f2", Level = 2, Name = "Floor 2", ShortLabel = "2F", Walls = BoxWalls("hq2", 36, 24) }
+                ]
+            },
+            new Building
+            {
+                Id = "bldg-annex",
+                Name = "East Annex",
+                Code = "ANNEX",
+                NinjaLocation = "ANNEX",
+                Address = "200 Main St",
+                Department = "Operations",
+                Color = "#0f766e",
+                Notes = "Sample secondary building. Add, rename, or delete buildings as needed.",
+                Origin = new(-104.9885, 39.7398),
+                WidthMeters = 28,
+                DepthMeters = 18,
+                BearingDeg = 0,
+                FloorHeightMeters = 3.8,
+                Floors =
+                [
+                    new Floor { Id = "anx-f1", Level = 1, Name = "Floor 1", ShortLabel = "1F", Walls = BoxWalls("anx1", 28, 18) }
+                ]
+            }
+        ]
+    };
+}

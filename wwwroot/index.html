@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Campus Map — Interactive 2.5D Workstation &amp; User Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-badge" title="Campus Map">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2L4 7v10l8 5 8-5V7l-8-5z" />
+              <path d="M12 22V12" />
+              <path d="M4 7l8 5 8-5" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span id="brandTitle" class="brand-title">Campus Map</span>
+            <span class="brand-sub">2.5D Workstation &amp; User Map</span>
+          </div>
+        </div>
+        <div id="headerStats" class="stats-pill">Loading...</div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8" />
+            <path d="M21 21l-4.35-4.35" />
+          </svg>
+          <input id="globalSearch" type="text" autocomplete="off" placeholder="Search person, username, hostname, IP, serial, model, or accessory..." />
+          <kbd class="search-kbd">/</kbd>
+          <div id="searchResults" class="search-results hidden"></div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="mode-switch" role="tablist">
+          <button id="btnModeMap" class="mode-btn active" type="button">2.5D Map</button>
+          <button id="btnModeEditor" class="mode-btn" type="button">Floor Plan Editor</button>
+        </div>
+        <button id="btnOpenImport" class="btn btn-secondary" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          Import &amp; Sync
+        </button>
+        <div id="saveBadge" class="save-badge saved">Saved</div>
+      </div>
+    </header>
+
+    <!-- Main Workspace Body -->
+    <div class="workspace">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-tabs">
+          <button class="sidebar-tab active" data-tab="buildings" type="button">Buildings</button>
+          <button class="sidebar-tab" data-tab="unassigned" type="button">
+            Unassigned <span id="unassignedCountBadge" class="mini-badge">0</span>
+          </button>
+        </div>
+
+        <div id="sidebarTabBuildings" class="sidebar-panel active">
+          <div class="panel-actions">
+            <button id="btnAddBuilding" class="btn btn-primary btn-sm" type="button">+ Add Building</button>
+            <button id="btnResetView" class="btn btn-ghost btn-sm" type="button">Campus View</button>
+          </div>
+          <div id="buildingList" class="card-list"></div>
+        </div>
+
+        <div id="sidebarTabUnassigned" class="sidebar-panel">
+          <div class="panel-hint">
+            NinjaOne devices not placed on a floor plan yet (IT Storage, Unknown location, iPads/mobile). In <strong>Floor Plan Editor</strong>, drag any item straight onto the floor!
+          </div>
+          <input id="unassignedFilter" class="input-sm" type="text" placeholder="Filter hostname, user, model..." />
+          <div class="filter-row">
+            <select id="unassignedLocFilter" class="select-xs">
+              <option value="">All Locations</option>
+            </select>
+            <select id="unassignedTypeFilter" class="select-xs">
+              <option value="">All Types</option>
+              <option value="Agent">Workstations</option>
+              <option value="Mobile Device">Mobile / iPads</option>
+            </select>
+          </div>
+          <div id="unassignedList" class="card-list"></div>
+        </div>
+      </aside>
+
+      <!-- Main Stage: Map View OR Floor Plan Editor -->
+      <main class="stage">
+        <!-- Satellite 2.5D Map View Container -->
+        <section id="mapStage" class="stage-pane active">
+          <div id="map"></div>
+
+          <!-- Top-Right Map Control -->
+          <div class="map-controls">
+            <div class="ctrl-group">
+              <button id="btnToggle3D" class="ctrl-btn active" type="button" title="Toggle 2.5D tilted perspective">2.5D Tilt</button>
+            </div>
+          </div>
+
+          <!-- Add Building Placement Banner -->
+          <div id="placeBuildingBanner" class="map-banner hidden">
+            <span><strong>Click anywhere on the satellite map</strong> to place the new building footprint.</span>
+            <button id="btnCancelPlaceBuilding" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          </div>
+
+          <!-- Building Alignment Overlay Panel -->
+          <div id="alignPanel" class="align-panel hidden">
+            <div class="align-header">
+              <strong>Align Building on Satellite</strong>
+              <button id="btnCloseAlign" class="icon-btn" type="button" title="Done">✕</button>
+            </div>
+            <p class="align-tip">Drag the orange center handle onto the real building roof or adjust size &amp; rotation below.</p>
+            <div class="align-grid">
+              <label>Width (m) <input id="alignWidth" type="range" min="8" max="120" step="1" /><span id="alignWidthVal"></span></label>
+              <label>Depth (m) <input id="alignDepth" type="range" min="8" max="100" step="1" /><span id="alignDepthVal"></span></label>
+              <label>Rotation (°) <input id="alignBearing" type="range" min="0" max="359" step="1" /><span id="alignBearingVal"></span></label>
+            </div>
+            <div class="align-actions">
+              <button id="btnDoneAlign" class="btn btn-primary btn-sm" type="button">Done Aligning</button>
+            </div>
+          </div>
+
+          <!-- Bottom-Left Active Building & Floor Switcher HUD -->
+          <div id="floorHud" class="floor-hud hidden">
+            <div class="floor-hud-head">
+              <div>
+                <div id="floorHudTitle" class="floor-hud-title">Building</div>
+                <div id="floorHudAddr" class="floor-hud-sub">Address</div>
+              </div>
+              <button id="btnCloseFocus" class="icon-btn" type="button" title="Exit building focus">✕</button>
+            </div>
+            <div class="floor-hud-body">
+              <div id="floorButtons" class="floor-pills"></div>
+              <div class="floor-hud-actions">
+                <button id="btnToggleStack" class="btn btn-secondary btn-xs" type="button" title="Exploded 2.5D multi-story stack view">2.5D Stack</button>
+                <button id="btnAlignBuilding" class="btn btn-secondary btn-xs" type="button" title="Reposition or rotate building on satellite">Align Roof</button>
+                <button id="btnEditThisFloor" class="btn btn-primary btn-xs" type="button">Edit Floor Plan</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Map Legend -->
+          <div class="map-legend">
+            <span class="legend-item"><i class="dot dot-online"></i>Online</span>
+            <span class="legend-item"><i class="dot dot-offline"></i>Offline</span>
+            <span class="legend-item"><i class="dot dot-stale"></i>Stale (&gt;30d)</span>
+            <span class="legend-item"><i class="dot dot-unlinked"></i>Unlinked</span>
+          </div>
+        </section>
+
+        <!-- Floor Plan Editor Stage -->
+        <section id="editorStage" class="stage-pane">
+          <div class="editor-toolbar">
+            <div class="editor-context">
+              <select id="editorBuildingSelect" class="select-sm"></select>
+              <select id="editorFloorSelect" class="select-sm"></select>
+              <button id="btnEditorAddFloor" class="btn btn-ghost btn-xs" type="button" title="Add a new story/level">+ Floor</button>
+            </div>
+
+            <div class="editor-tools" role="toolbar">
+              <button class="tool-btn active" data-tool="select" type="button" title="Select & Drag (V)">Select / Drag</button>
+              <button class="tool-btn" data-tool="room" type="button" title="Drag to draw a room/zone (R)">+ Room</button>
+              <button class="tool-btn" data-tool="wall" type="button" title="Click start and end to draw a wall (W)">+ Wall</button>
+              <button class="tool-btn" data-tool="desk" type="button" title="Click to place a workstation (D)">+ Workstation</button>
+              <button class="tool-btn" data-tool="gear" type="button" title="Click to place a printer/shared device (P)">+ Shared Gear</button>
+            </div>
+
+            <div class="editor-utils">
+              <label class="snap-label">
+                Snap
+                <select id="editorSnapSelect" class="select-xs">
+                  <option value="0.25">0.25m</option>
+                  <option value="0.5" selected>0.5m</option>
+                  <option value="1">1.0m</option>
+                  <option value="0">Off</option>
+                </select>
+              </label>
+              <button id="btnEditorUndo" class="btn btn-ghost btn-xs" type="button" title="Undo (Ctrl+Z)">Undo</button>
+              <button id="btnEditorTracing" class="btn btn-secondary btn-xs" type="button" title="Upload hallway exit map or sketch to trace over">Tracing Overlay</button>
+              <button id="btnEditorDelete" class="btn btn-danger-ghost btn-xs" type="button" title="Delete selected item (Del)">Delete</button>
+              <button id="btnEditorDone" class="btn btn-primary btn-xs" type="button">View in 2.5D Map</button>
+            </div>
+          </div>
+
+          <!-- Tracing Image Calibration Drawer -->
+          <div id="tracingBar" class="tracing-bar hidden">
+            <div class="tracing-row">
+              <label class="btn btn-secondary btn-xs file-btn">
+                Upload Reference Image
+                <input id="tracingFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+              </label>
+              <span id="tracingFileName" class="tracing-fname">No image loaded (tip: snap a hallway fire-exit map or hand sketch)</span>
+              <label class="check-inline"><input id="tracingVisible" type="checkbox" checked /> Visible</label>
+              <button id="btnClearTracing" class="btn btn-ghost btn-xs" type="button">Remove</button>
+              <button id="btnCloseTracing" class="icon-btn" type="button">✕</button>
+            </div>
+            <div class="tracing-sliders">
+              <label>Opacity <input id="tracingOpacity" type="range" min="0.05" max="0.95" step="0.05" value="0.45" /></label>
+              <label>Scale <input id="tracingScale" type="range" min="0.2" max="2.5" step="0.02" value="1" /></label>
+              <label>Offset X <input id="tracingOffsetX" type="range" min="-25" max="25" step="0.25" value="0" /></label>
+              <label>Offset Y <input id="tracingOffsetY" type="range" min="-25" max="25" step="0.25" value="0" /></label>
+              <label>Rotate <input id="tracingRotate" type="range" min="-180" max="180" step="1" value="0" /></label>
+            </div>
+          </div>
+
+          <div class="editor-canvas-wrap">
+            <canvas id="editorCanvas"></canvas>
+            <div id="editorHint" class="editor-hint">
+              Drag workstations into place • Scroll to zoom • Right-drag or Space+drag to pan • Drag unassigned devices from the left panel
+            </div>
+            <div class="editor-zoom-controls">
+              <button id="btnEditorZoomIn" class="icon-btn-sq" type="button">+</button>
+              <button id="btnEditorZoomFit" class="icon-btn-sq" type="button">Fit</button>
+              <button id="btnEditorZoomOut" class="icon-btn-sq" type="button">−</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right Inspector Drawer -->
+      <aside id="inspector" class="inspector hidden">
+        <div class="inspector-head">
+          <div id="inspectorHeadTitle" class="inspector-title">Details</div>
+          <button id="btnCloseInspector" class="icon-btn" type="button" title="Close inspector">✕</button>
+        </div>
+        <div id="inspectorBody" class="inspector-body"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Import & Sync Modal -->
+  <div id="importModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2>NinjaOne &amp; Active Directory Sync</h2>
+          <p>Workstations match NinjaOne hostnames for live logged-in users and specs, enriched by Active Directory user profiles.</p>
+        </div>
+        <button id="btnCloseImportModal" class="icon-btn" type="button">✕</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button class="modal-tab active" data-mtab="ninja-csv" type="button">1. NinjaOne CSV</button>
+        <button class="modal-tab" data-mtab="ad-import" type="button">2. Active Directory</button>
+        <button class="modal-tab" data-mtab="ninja-api" type="button">3. Live NinjaOne API v2</button>
+        <button class="modal-tab" data-mtab="backup" type="button">4. Backup &amp; Reset</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: NinjaOne CSV -->
+        <div id="mtab-ninja-csv" class="modal-pane active">
+          <div class="info-box">
+            <strong>NinjaOne Devices CSV Import:</strong> Supports your exact NinjaOne export format (<code>System Name</code>, <code>Display Name</code>, <code>Location</code>, <code>Last Login</code>, <code>Last Online</code>, <code>Device Make/Model</code>, <code>IPv4 Addresses</code>, <code>Memory Capacity GiB</code>, <code>Volumes</code>, etc.).
+          </div>
+          <div class="dropzone" id="ninjaCsvDropzone">
+            <p><strong>Drop NinjaOne Devices CSV here</strong> or click to browse</p>
+            <input id="ninjaCsvFile" type="file" accept=".csv,text/csv" hidden />
+            <button id="btnBrowseNinjaCsv" class="btn btn-secondary btn-sm" type="button">Choose CSV File</button>
+          </div>
+          <div class="form-row-inline">
+            <label class="radio-inline"><input type="radio" name="ninjaMode" value="merge" checked /> Merge / update existing devices</label>
+            <label class="radio-inline"><input type="radio" name="ninjaMode" value="replace" /> Replace entire NinjaOne list</label>
+          </div>
+          <label class="check-inline">
+            <input id="ninjaAutoPlace" type="checkbox" checked />
+            Auto-place newly matched workstations into their building by NinjaOne <code>Location</code>
+          </label>
+          <div id="ninjaCsvStatus" class="import-status"></div>
+        </div>
+
+        <!-- Tab 2: Active Directory -->
+        <div id="mtab-ad-import" class="modal-pane">
+          <div class="info-box">
+            <strong>PowerShell AD Export (no RSAT required!):</strong> Run <code>scripts\Export-ADUsers.ps1</code> on any domain-joined PC to pull Display Name, Title, Department, Email, Phone/Extension, and Manager.
+          </div>
+          <pre class="code-snippet">.\scripts\Export-ADUsers.ps1 -PushUrl "http://localhost:5150/api/import/ad?mode=replace"</pre>
+          <div class="dropzone" id="adDropzone">
+            <p><strong>Drop Active Directory JSON or CSV file here</strong> or click to browse</p>
+            <input id="adFile" type="file" accept=".json,.csv,application/json,text/csv" hidden />
+            <button id="btnBrowseAd" class="btn btn-secondary btn-sm" type="button">Choose JSON / CSV File</button>
+          </div>
+          <div class="form-row-inline">
+            <label class="radio-inline"><input type="radio" name="adMode" value="merge" checked /> Merge / update AD users</label>
+            <label class="radio-inline"><input type="radio" name="adMode" value="replace" /> Replace entire AD directory</label>
+          </div>
+          <div id="adImportStatus" class="import-status"></div>
+        </div>
+
+        <!-- Tab 3: Live NinjaOne API v2 -->
+        <div id="mtab-ninja-api" class="modal-pane">
+          <div class="info-box">
+            <strong>Live NinjaOne API v2:</strong> In NinjaOne Administration → Apps → API, create an API Client (<code>Client Credentials</code> grant, <code>monitoring</code> scope). Credentials are saved locally in <code>data/ninja-config.json</code>.
+          </div>
+          <div class="form-grid">
+            <label>NinjaOne Instance URL
+              <input id="ninjaApiBaseUrl" type="text" placeholder="https://app.ninjarmm.com" />
+            </label>
+            <label>OAuth Scope
+              <input id="ninjaApiScope" type="text" placeholder="monitoring" />
+            </label>
+            <label>Client ID
+              <input id="ninjaApiClientId" type="text" placeholder="Your NinjaOne Client ID" />
+            </label>
+            <label>Client Secret <span id="ninjaSecretHint" class="muted"></span>
+              <input id="ninjaApiClientSecret" type="password" placeholder="Leave blank to keep existing secret" />
+            </label>
+          </div>
+          <div class="modal-actions-row">
+            <button id="btnSaveNinjaConfig" class="btn btn-secondary" type="button">Save API Settings</button>
+            <button id="btnSyncNinjaNow" class="btn btn-primary" type="button">Sync Devices from NinjaOne Now</button>
+          </div>
+          <div id="ninjaApiStatus" class="import-status"></div>
+        </div>
+
+        <!-- Tab 4: Backup & Reset -->
+        <div id="mtab-backup" class="modal-pane">
+          <div class="backup-grid">
+            <div class="backup-card">
+              <h4>Export Full Map Backup</h4>
+              <p>Download a complete JSON snapshot of all buildings, walls, workstation placements, NinjaOne data, and AD records.</p>
+              <button id="btnDownloadBackup" class="btn btn-secondary btn-sm" type="button">Download JSON Backup</button>
+            </div>
+            <div class="backup-card">
+              <h4>Restore from Backup</h4>
+              <p>Restore a previously downloaded JSON backup file.</p>
+              <label class="btn btn-secondary btn-sm file-btn">
+                Upload Backup JSON
+                <input id="restoreFileInput" type="file" accept=".json,application/json" hidden />
+              </label>
+            </div>
+            <div class="backup-card">
+              <h4>Clear Placed Stations</h4>
+              <p>Removes all placed workstations from floor plans (moving them back to Unassigned) while keeping your buildings and walls intact.</p>
+              <button id="btnClearStations" class="btn btn-danger-ghost btn-sm" type="button">Clear Floor Placements</button>
+            </div>
+            <div class="backup-card">
+              <h4>Reset Building Shells</h4>
+              <p>Resets building outlines and floors to empty shells (does not delete your imported NinjaOne or AD data).</p>
+              <button id="btnResetCampus" class="btn btn-ghost btn-sm" type="button">Reset Empty Shells</button>
+            </div>
+          </div>
+          <div id="backupStatus" class="import-status"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

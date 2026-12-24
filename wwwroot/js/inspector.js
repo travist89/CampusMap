@@ -1,0 +1,492 @@
+// Right-Hand Inspector Drawer for Workstations (NinjaOne + Active Directory + Accessories),
+// Rooms/Zones, Walls, and Building Properties.
+
+const ROOM_SWATCHES = [
+  '#dbeafe', '#e0f2fe', '#dcfce7', '#ccfbf1', '#fef3c7',
+  '#ffedd5', '#fee2e2', '#ede9fe', '#f1f5f9', '#fce7f3'
+];
+
+const ACCESSORY_TYPES = [
+  'Monitor', 'Dock', 'Phone', 'Printer', 'Scanner', 'UPS', 'Webcam', 'Headset', 'BadgeReader', 'Other'
+];
+
+export function renderInspector(container, titleEl, state, ctx, actions) {
+  const { selection } = ctx;
+  if (!selection) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const building = (state.campus.buildings || []).find(b => b.id === selection.buildingId);
+  if (!building) return;
+
+  if (selection.type === 'building') {
+    renderBuildingInspector(container, titleEl, building, state, actions);
+    return;
+  }
+
+  const floor = (building.floors || []).find(f => f.id === selection.floorId);
+  if (!floor) return;
+
+  if (selection.type === 'station') {
+    const station = (floor.stations || []).find(s => s.id === selection.id);
+    if (station) renderStationInspector(container, titleEl, building, floor, station, state, actions);
+  } else if (selection.type === 'room') {
+    const rm = (floor.rooms || []).find(r => r.id === selection.id);
+    if (rm) renderRoomInspector(container, titleEl, building, floor, rm, actions);
+  } else if (selection.type === 'wall') {
+    const wl = (floor.walls || []).find(w => w.id === selection.id);
+    if (wl) renderWallInspector(container, titleEl, building, floor, wl, actions);
+  }
+}
+
+function renderStationInspector(container, titleEl, building, floor, st, state, actions) {
+  const resolved = actions.resolveStation(st);
+  const allNinja = state.ninjaDevices || [];
+  const ninja = resolved.ninjaDevice;
+  const ad = resolved.adUser;
+
+  const roleBadge = ninja?.deviceType || (st.kind === 'laptop' ? 'Laptop' : st.kind === 'workstation' ? 'Workstation' : st.kind);
+  titleEl.innerHTML = `<span>${esc(roleBadge)}</span> <span class="pill pill-neutral">${esc(building.code)} · ${esc(floor.shortLabel || 'F' + floor.level)}</span>`;
+
+  const initials = getInitials(resolved.displayName || st.hostname || st.label);
+  const statusPill =
+    resolved.status === 'Online' ? '<span class="pill pill-online">● Online</span>' :
+    resolved.status === 'Offline' ? '<span class="pill pill-offline">● Offline</span>' :
+    resolved.status === 'Stale' ? '<span class="pill pill-stale">● Stale (&gt;30d)</span>' :
+    '<span class="pill pill-neutral">Not Linked</span>';
+
+  const sourcePill = resolved.sourceLabel
+    ? `<span class="pill pill-live">${esc(resolved.sourceLabel)}</span>`
+    : '';
+
+  const diskPct = ninja?.diskUsagePct;
+  const diskClass = diskPct >= 92 ? 'crit' : diskPct >= 80 ? 'warn' : '';
+  const diskHtml = ninja?.diskSummary ? `
+    <div class="disk-bar-wrap">
+      <div class="card-row"><span class="kv-key">Storage</span><span class="kv-val">${esc(ninja.diskSummary)}</span></div>
+      ${diskPct != null ? `<div class="disk-bar-track"><div class="disk-bar-fill ${diskClass}" style="width:${Math.min(100, diskPct)}%"></div></div>` : ''}
+    </div>` : '';
+
+  const osText = [
+    (ninja?.osName || '').replace(/^Microsoft\s+/i, '').replace(/\s+Edition$/i, ''),
+    ninja?.osReleaseId
+  ].filter(Boolean).join(' ');
+
+  const accessoriesHtml = (st.accessories || []).map((acc, idx) => `
+    <div class="acc-item">
+      <div>
+        <div class="acc-title">${esc(acc.type)}${acc.label ? ' — ' + esc(acc.label) : ''}</div>
+        <div class="acc-sub">${[acc.model, acc.serial ? 'S/N: ' + acc.serial : '', acc.assetTag ? 'Tag: ' + acc.assetTag : ''].filter(Boolean).map(esc).join(' · ') || 'No model details'}</div>
+      </div>
+      <button class="icon-btn" data-del-acc="${idx}" title="Remove accessory">✕</button>
+    </div>
+  `).join('') || '<div class="muted">No desk accessories recorded yet.</div>';
+
+  // All building/floor options for one-click move
+  const floorTargets = [];
+  for (const b of state.campus.buildings || []) {
+    for (const f of [...(b.floors || [])].sort((a, z) => a.level - z.level)) {
+      floorTargets.push({ bId: b.id, fId: f.id, label: `${b.name} — ${f.shortLabel} (${f.name})` });
+    }
+  }
+  const currentTargetVal = `${building.id}|${floor.id}`;
+
+  container.innerHTML = `
+    <div class="insp-card hero">
+      <div class="insp-section-title">
+        <span>Assigned Person</span>
+        <span>${sourcePill}</span>
+      </div>
+      <div class="user-hero">
+        <div class="avatar">${esc(initials)}</div>
+        <div>
+          <div class="user-name">${esc(resolved.displayName || 'Unassigned Seat')}</div>
+          <div class="user-role">${esc([resolved.title, resolved.department].filter(Boolean).join(' · ') || (ninja?.lastLoggedInUser ? 'Last Login: ' + ninja.lastLoggedInUser : 'Link a NinjaOne hostname below'))}</div>
+        </div>
+      </div>
+      <div class="user-contact">
+        ${ad?.email ? `<a href="mailto:${esc(ad.email)}">${esc(ad.email)}</a>` : ''}
+        ${resolved.phone ? `<span>📞 ${esc(resolved.phone)}${resolved.extension ? ' x' + esc(resolved.extension) : ''}</span>` : (resolved.extension ? `<span>📞 Ext. ${esc(resolved.extension)}</span>` : '')}
+        ${ad?.manager ? `<span class="muted">Mgr: ${esc(ad.manager)}</span>` : ''}
+        ${!ad && ninja?.lastLoggedInUser ? `<span class="muted">Import AD to pull title, dept, phone &amp; email</span>` : ''}
+      </div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title">
+        <span>NinjaOne Workstation Data</span>
+        <span>${statusPill}</span>
+      </div>
+      <div class="field-stack">
+        <div class="field-row-2">
+          <label>Label
+            <input id="inspStLabel" type="text" value="${esc(st.label)}" />
+          </label>
+          <label>Type
+            <select id="inspStKind">
+              ${['workstation', 'laptop', 'mobile', 'printer', 'kiosk', 'av'].map(k => `<option value="${k}" ${st.kind === k ? 'selected' : ''}>${k}</option>`).join('')}
+            </select>
+          </label>
+        </div>
+        <label>Linked Hostname (NinjaOne System Name)
+          <input id="inspStHost" type="text" list="ninjaHostnameList" value="${esc(st.hostname)}" placeholder="e.g. WS-101" />
+          <datalist id="ninjaHostnameList">
+            ${allNinja.map(d => `<option value="${esc(d.hostname)}">${esc(d.displayName)} · ${esc(d.lastLoggedInUser || d.locationTag || '')}</option>`).join('')}
+          </datalist>
+        </label>
+      </div>
+
+      ${ninja ? `
+        <div class="kv-grid" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
+          <div class="kv-key">Display Name</div><div class="kv-val">${esc(ninja.displayName || '—')}</div>
+          <div class="kv-key">Last Login</div><div class="kv-val mono">${esc(ninja.lastLoggedInUser || '—')}</div>
+          <div class="kv-key">Ninja Location</div><div class="kv-val">${esc(ninja.locationTag || '—')}${ninja.domain ? ' · ' + esc(ninja.domain) : ''}</div>
+          <div class="kv-key">Make / Model</div><div class="kv-val">${esc([ninja.manufacturer, ninja.model].filter(Boolean).join(' ') || '—')}</div>
+          <div class="kv-key">Serial / Tag</div><div class="kv-val mono">${esc(ninja.serialNumber || '—')}</div>
+          <div class="kv-key">IPv4 Address</div><div class="kv-val mono">${esc(ninja.ipAddress || '—')} ${ninja.ipAddress ? `<button class="btn btn-ghost btn-xs" id="btnCopyIp" type="button" style="padding:1px 5px;margin-left:4px;">Copy</button>` : ''}</div>
+          ${ninja.publicIp ? `<div class="kv-key">Public IP</div><div class="kv-val mono">${esc(ninja.publicIp)}</div>` : ''}
+          ${ninja.macAddress ? `<div class="kv-key">MAC</div><div class="kv-val mono">${esc(ninja.macAddress)}</div>` : ''}
+          <div class="kv-key">OS</div><div class="kv-val">${esc(osText || '—')}</div>
+          <div class="kv-key">CPU / RAM</div><div class="kv-val">${esc([ninja.cpu, ninja.ramGb].filter(Boolean).join(' · ') || '—')}</div>
+          ${ninja.wifiSsid ? `<div class="kv-key">Wi-Fi SSID</div><div class="kv-val">${esc(ninja.wifiSsid)}</div>` : ''}
+          <div class="kv-key">Last Online</div><div class="kv-val">${esc(ninja.lastContact || '—')}</div>
+          ${ninja.lastBootTime ? `<div class="kv-key">Last Boot</div><div class="kv-val">${esc(ninja.lastBootTime)}</div>` : ''}
+        </div>
+        ${diskHtml}
+      ` : (st.hostname ? `<div class="muted" style="margin-top:8px;">Hostname <code>${esc(st.hostname)}</code> not found in imported NinjaOne devices yet.</div>` : '')}
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title"><span>Placement &amp; Notes</span></div>
+      <div class="field-stack">
+        <label>Building &amp; Floor (quick move)
+          <select id="inspStMoveFloor">
+            ${floorTargets.map(t => `<option value="${esc(t.bId + '|' + t.fId)}" ${currentTargetVal === (t.bId + '|' + t.fId) ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}
+          </select>
+        </label>
+        <div class="field-row-2">
+          <label>Asset Tag
+            <input id="inspStAsset" type="text" value="${esc(st.assetTag)}" placeholder="Optional" />
+          </label>
+          <label>Wall Jack / Port
+            <input id="inspStJack" type="text" value="${esc(st.portJack)}" placeholder="Optional" />
+          </label>
+        </div>
+        <label>Notes
+          <textarea id="inspStNotes" placeholder="Desk notes, dock details, special software, etc.">${esc(st.notes)}</textarea>
+        </label>
+      </div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title"><span>Accessories &amp; Peripherals (${(st.accessories || []).length})</span></div>
+      <div id="accList">${accessoriesHtml}</div>
+      <div class="field-stack" style="margin-top:9px;padding-top:9px;border-top:1px solid var(--border);">
+        <div class="field-row-2">
+          <select id="newAccType">${ACCESSORY_TYPES.map(t => `<option value="${t}">${t}</option>`).join('')}</select>
+          <input id="newAccLabel" type="text" placeholder="Label (e.g. Dual 24&quot;)" />
+        </div>
+        <div class="field-row-2">
+          <input id="newAccModel" type="text" placeholder="Model (e.g. Dell WD19S)" />
+          <input id="newAccSerial" type="text" placeholder="Serial / Tag (opt)" />
+        </div>
+        <button id="btnAddAccessory" class="btn btn-secondary btn-sm" type="button">+ Add Accessory</button>
+      </div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title"><span>Manual User Override</span></div>
+      <div class="field-stack">
+        <label class="check-inline" style="flex-direction:row;">
+          <input id="inspStPreferManual" type="checkbox" ${st.preferManualUser ? 'checked' : ''} />
+          Prefer manual person over NinjaOne / AD
+        </label>
+        <div class="field-row-2">
+          <label>Name <input id="inspStManName" type="text" value="${esc(st.manualUserName)}" /></label>
+          <label>Ext. <input id="inspStManExt" type="text" value="${esc(st.manualExtension)}" /></label>
+        </div>
+        <div class="field-row-2">
+          <label>Title <input id="inspStManTitle" type="text" value="${esc(st.manualTitle)}" /></label>
+          <label>Dept <input id="inspStManDept" type="text" value="${esc(st.manualDepartment)}" /></label>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex;justify-content:space-between;gap:8px;">
+      <button id="btnInspectEditFloor" class="btn btn-secondary btn-sm" type="button">Drag on Floor Plan</button>
+      <button id="btnDeleteStation" class="btn btn-danger-ghost btn-sm" type="button">Remove from Floor</button>
+    </div>
+  `;
+
+  const bindVal = (id, fn) => {
+    const el = container.querySelector('#' + id);
+    if (!el) return;
+    el.addEventListener('change', () => { fn(el.type === 'checkbox' ? el.checked : el.value); actions.onMutate(); });
+  };
+
+  bindVal('inspStLabel', v => st.label = v.trim() || 'Workstation');
+  bindVal('inspStKind', v => st.kind = v);
+  bindVal('inspStHost', v => st.hostname = v.trim());
+  bindVal('inspStAsset', v => st.assetTag = v.trim());
+  bindVal('inspStJack', v => st.portJack = v.trim());
+  bindVal('inspStNotes', v => st.notes = v);
+  bindVal('inspStPreferManual', v => st.preferManualUser = v);
+  bindVal('inspStManName', v => st.manualUserName = v.trim());
+  bindVal('inspStManExt', v => st.manualExtension = v.trim());
+  bindVal('inspStManTitle', v => st.manualTitle = v.trim());
+  bindVal('inspStManDept', v => st.manualDepartment = v.trim());
+
+  container.querySelector('#inspStMoveFloor')?.addEventListener('change', (e) => {
+    const [targetBId, targetFId] = e.target.value.split('|');
+    if (targetBId && targetFId && (targetBId !== building.id || targetFId !== floor.id)) {
+      actions.moveStation(building.id, floor.id, st.id, targetBId, targetFId);
+    }
+  });
+
+  container.querySelector('#btnCopyIp')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText(ninja.ipAddress);
+    actions.toast(`Copied IP ${ninja.ipAddress}`);
+  });
+
+  container.querySelector('#btnAddAccessory')?.addEventListener('click', () => {
+    const type = container.querySelector('#newAccType').value;
+    const label = container.querySelector('#newAccLabel').value.trim();
+    const model = container.querySelector('#newAccModel').value.trim();
+    const serial = container.querySelector('#newAccSerial').value.trim();
+    if (!label && !model) {
+      actions.toast('Enter at least a label or model for the accessory.');
+      return;
+    }
+    st.accessories = st.accessories || [];
+    st.accessories.push({
+      id: 'acc-' + Math.random().toString(36).slice(2, 9),
+      type,
+      label: label || type,
+      model,
+      serial,
+      assetTag: '',
+      notes: ''
+    });
+    actions.onMutate();
+  });
+
+  container.querySelectorAll('[data-del-acc]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const idx = parseInt(btn.dataset.delAcc, 10);
+      st.accessories.splice(idx, 1);
+      actions.onMutate();
+    });
+  });
+
+  container.querySelector('#btnInspectEditFloor')?.addEventListener('click', () => {
+    actions.openEditorFor(building.id, floor.id, { type: 'station', id: st.id });
+  });
+
+  container.querySelector('#btnDeleteStation')?.addEventListener('click', () => {
+    floor.stations = floor.stations.filter(x => x.id !== st.id);
+    actions.clearSelection();
+    actions.onMutate();
+    actions.toast('Removed workstation from floor (moved back to Unassigned)');
+  });
+}
+
+function renderRoomInspector(container, titleEl, building, floor, rm, actions) {
+  titleEl.textContent = 'Room / Zone Properties';
+  container.innerHTML = `
+    <div class="insp-card">
+      <div class="field-stack">
+        <div class="field-row-2">
+          <label>Room Name <input id="inspRmName" type="text" value="${esc(rm.name)}" /></label>
+          <label>Room # <input id="inspRmNum" type="text" value="${esc(rm.roomNumber)}" /></label>
+        </div>
+        <div class="field-row-2">
+          <label>Department <input id="inspRmDept" type="text" value="${esc(rm.department)}" /></label>
+          <label>Zone Type
+            <select id="inspRmType">
+              ${['office', 'open', 'conference', 'lobby', 'hallway', 'utility'].map(t => `<option value="${t}" ${rm.type === t ? 'selected' : ''}>${t}</option>`).join('')}
+            </select>
+          </label>
+        </div>
+        <label>Zone Fill Color
+          <div class="swatch-row">
+            ${ROOM_SWATCHES.map(c => `<button type="button" class="swatch ${rm.color === c ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>`).join('')}
+          </div>
+        </label>
+      </div>
+    </div>
+    <button id="btnDeleteRoom" class="btn btn-danger-ghost btn-sm" type="button">Delete Room</button>
+  `;
+
+  container.querySelector('#inspRmName')?.addEventListener('change', e => { rm.name = e.target.value.trim(); actions.onMutate(); });
+  container.querySelector('#inspRmNum')?.addEventListener('change', e => { rm.roomNumber = e.target.value.trim(); actions.onMutate(); });
+  container.querySelector('#inspRmDept')?.addEventListener('change', e => { rm.department = e.target.value.trim(); actions.onMutate(); });
+  container.querySelector('#inspRmType')?.addEventListener('change', e => { rm.type = e.target.value; actions.onMutate(); });
+  container.querySelectorAll('.swatch').forEach(btn => {
+    btn.addEventListener('click', () => { rm.color = btn.dataset.color; actions.onMutate(); });
+  });
+  container.querySelector('#btnDeleteRoom')?.addEventListener('click', () => {
+    floor.rooms = floor.rooms.filter(x => x.id !== rm.id);
+    actions.clearSelection();
+    actions.onMutate();
+  });
+}
+
+function renderWallInspector(container, titleEl, building, floor, wl, actions) {
+  titleEl.textContent = 'Wall Segment';
+  const len = Math.hypot(wl.x2 - wl.x1, wl.y2 - wl.y1).toFixed(2);
+  container.innerHTML = `
+    <div class="insp-card">
+      <div class="field-stack">
+        <div class="muted">Length: <strong>${len} m</strong> (drag endpoints in the canvas to resize)</div>
+        <label>Wall Style
+          <select id="inspWlKind">
+            <option value="interior" ${wl.kind === 'interior' ? 'selected' : ''}>Interior Partition</option>
+            <option value="exterior" ${wl.kind === 'exterior' ? 'selected' : ''}>Exterior Structural</option>
+            <option value="glass" ${wl.kind === 'glass' ? 'selected' : ''}>Glass Partition</option>
+            <option value="half" ${wl.kind === 'half' ? 'selected' : ''}>Half Wall / Counter</option>
+          </select>
+        </label>
+        <div class="field-row-2">
+          <label>Height (m) <input id="inspWlH" type="number" step="0.1" min="0.8" max="6" value="${wl.height || 2.5}" /></label>
+          <label>Thickness (m) <input id="inspWlT" type="number" step="0.02" min="0.08" max="0.6" value="${wl.thickness || 0.18}" /></label>
+        </div>
+      </div>
+    </div>
+    <button id="btnDeleteWall" class="btn btn-danger-ghost btn-sm" type="button">Delete Wall</button>
+  `;
+  container.querySelector('#inspWlKind')?.addEventListener('change', e => { wl.kind = e.target.value; actions.onMutate(); });
+  container.querySelector('#inspWlH')?.addEventListener('change', e => { wl.height = Number(e.target.value) || 2.5; actions.onMutate(); });
+  container.querySelector('#inspWlT')?.addEventListener('change', e => { wl.thickness = Number(e.target.value) || 0.18; actions.onMutate(); });
+  container.querySelector('#btnDeleteWall')?.addEventListener('click', () => {
+    floor.walls = floor.walls.filter(x => x.id !== wl.id);
+    actions.clearSelection();
+    actions.onMutate();
+  });
+}
+
+function renderBuildingInspector(container, titleEl, b, state, actions) {
+  titleEl.textContent = 'Building & Floors';
+  const sortedFloors = [...(b.floors || [])].sort((a, z) => z.level - a.level);
+
+  container.innerHTML = `
+    <div class="insp-card">
+      <div class="insp-section-title"><span>Facility Profile</span></div>
+      <div class="field-stack">
+        <div class="field-row-2">
+          <label>Building Name <input id="inspBName" type="text" value="${esc(b.name)}" /></label>
+          <label>Code <input id="inspBCode" type="text" value="${esc(b.code)}" /></label>
+        </div>
+        <label>NinjaOne Location Match (exact CSV Location)
+          <input id="inspBNinjaLoc" type="text" value="${esc(b.ninjaLocation || '')}" placeholder="e.g. MainOffice, Annex" />
+        </label>
+        <label>Address
+          <div style="display:flex;gap:6px;">
+            <input id="inspBAddr" type="text" value="${esc(b.address)}" style="flex:1;" />
+            <button id="btnGeocodeAddr" class="btn btn-secondary btn-xs" type="button" title="Snap building to this address on satellite">Locate</button>
+          </div>
+        </label>
+        <label>Departments <input id="inspBDept" type="text" value="${esc(b.department)}" /></label>
+        <div class="field-row-2">
+          <label>Width (m) <input id="inspBW" type="number" min="8" max="150" value="${b.widthMeters}" /></label>
+          <label>Depth (m) <input id="inspBD" type="number" min="8" max="150" value="${b.depthMeters}" /></label>
+        </div>
+        <div class="field-row-2">
+          <label>Rotation (°) <input id="inspBRot" type="number" min="0" max="359" value="${Math.round(b.bearingDeg || 0)}" /></label>
+          <label>Roof Color <input id="inspBCol" type="color" value="${b.color || '#2563eb'}" style="height:32px;padding:2px;" /></label>
+        </div>
+        <label>Notes <textarea id="inspBNotes">${esc(b.notes)}</textarea></label>
+      </div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title">
+        <span>Stories / Levels (${sortedFloors.length})</span>
+        <button id="btnAddFloorInBldg" class="btn btn-secondary btn-xs" type="button">+ Add Level</button>
+      </div>
+      ${sortedFloors.map(f => `
+        <div class="acc-item">
+          <div>
+            <div class="acc-title">${esc(f.shortLabel)} — ${esc(f.name)}</div>
+            <div class="acc-sub">${(f.stations || []).length} workstations</div>
+          </div>
+          <div style="display:flex;gap:4px;">
+            <button class="btn btn-ghost btn-xs" data-edit-fl="${esc(f.id)}" type="button">Edit</button>
+            ${sortedFloors.length > 1 ? `<button class="icon-btn" data-del-fl="${esc(f.id)}" title="Delete floor">✕</button>` : ''}
+          </div>
+        </div>
+      `).join('')}
+    </div>
+
+    <div style="display:flex;justify-content:space-between;gap:8px;">
+      <button id="btnBldgAlignSat" class="btn btn-secondary btn-sm" type="button">Align on Satellite</button>
+      <button id="btnDeleteBuilding" class="btn btn-danger-ghost btn-sm" type="button">Delete Building</button>
+    </div>
+  `;
+
+  const bindVal = (id, fn) => {
+    container.querySelector('#' + id)?.addEventListener('change', e => { fn(e.target.value); actions.onMutate(); });
+  };
+  bindVal('inspBName', v => b.name = v.trim() || 'Building');
+  bindVal('inspBCode', v => b.code = v.trim() || 'BLDG');
+  bindVal('inspBNinjaLoc', v => b.ninjaLocation = v.trim());
+  bindVal('inspBAddr', v => b.address = v.trim());
+  bindVal('inspBDept', v => b.department = v.trim());
+  bindVal('inspBW', v => b.widthMeters = Math.max(8, Number(v) || 24));
+  bindVal('inspBD', v => b.depthMeters = Math.max(8, Number(v) || 18));
+  bindVal('inspBRot', v => b.bearingDeg = ((Number(v) || 0) % 360 + 360) % 360);
+  bindVal('inspBCol', v => b.color = v);
+  bindVal('inspBNotes', v => b.notes = v);
+
+  container.querySelector('#btnGeocodeAddr')?.addEventListener('click', async () => {
+    const addr = container.querySelector('#inspBAddr')?.value.trim();
+    if (!addr) { actions.toast('Enter a street address first.'); return; }
+    try {
+      const url = 'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=' +
+        encodeURIComponent(addr) + '&maxLocations=1&f=json';
+      const resp = await fetch(url);
+      const data = await resp.json();
+      const hit = data?.candidates?.[0];
+      if (!hit?.location) throw new Error('Address not found.');
+      b.address = addr;
+      b.origin = { lng: hit.location.x, lat: hit.location.y };
+      actions.onMutate();
+      actions.flyToBuilding?.(b.id);
+      actions.toast(`Located: ${hit.address}`);
+    } catch (err) {
+      actions.toast(`Could not geocode address: ${err.message}`);
+    }
+  });
+
+  container.querySelector('#btnAddFloorInBldg')?.addEventListener('click', () => actions.addFloor(b.id));
+  container.querySelector('#btnBldgAlignSat')?.addEventListener('click', () => actions.startAlignBuilding(b.id));
+  container.querySelector('#btnDeleteBuilding')?.addEventListener('click', () => {
+    if (!confirm(`Delete "${b.name}" and all of its floor plans?`)) return;
+    actions.deleteBuilding(b.id);
+  });
+
+  container.querySelectorAll('[data-edit-fl]').forEach(btn => {
+    btn.addEventListener('click', () => actions.openEditorFor(b.id, btn.dataset.editFl, null));
+  });
+  container.querySelectorAll('[data-del-fl]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!confirm('Delete this floor and its desks/walls?')) return;
+      b.floors = b.floors.filter(f => f.id !== btn.dataset.delFl);
+      actions.onMutate();
+    });
+  });
+}
+
+function getInitials(name) {
+  const parts = String(name || '?').trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  return parts[0].slice(0, 2).toUpperCase();
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
