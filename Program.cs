@@ -265,7 +265,8 @@ app.MapPost("/api/reset-campus", async (DataStore ds) =>
 });
 
 var configuredUrls = Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
-if (string.IsNullOrWhiteSpace(configuredUrls) && !args.Any(a => a.StartsWith("--urls", StringComparison.OrdinalIgnoreCase)))
+var isRunningInIis = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ASPNETCORE_IIS_PHYSICAL_PATH"));
+if (!isRunningInIis && !app.Urls.IsReadOnly && string.IsNullOrWhiteSpace(configuredUrls) && !args.Any(a => a.StartsWith("--urls", StringComparison.OrdinalIgnoreCase)))
 {
     app.Urls.Add("http://localhost:5150");
 }
