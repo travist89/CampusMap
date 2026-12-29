@@ -18,12 +18,15 @@ const state = {
   focusedBuildingId: null,
   activeFloorId: null,
   selection: null, // { type: 'station'|'room'|'wall'|'building', buildingId, floorId?, id }
-  aligningBuildingId: null
+  aligningBuildingId: null,
+  isSyncing: false
 };
 
 let mapCtrl;
 let editorCtrl;
+let importModalCtrl;
 let saveTimer = null;
+let liveEventSource = null;
 
 document.addEventListener('DOMContentLoaded', () => {
   bootstrap();
@@ -33,6 +36,8 @@ async function bootstrap() {
   initControllers();
   bindGlobalUi();
   await loadSnapshot(true);
+  connectLiveEvents();
+  setInterval(() => renderLivePill(), 15000);
 }
 
 function initControllers() {
@@ -70,13 +75,81 @@ function initControllers() {
     onShortcutTool: (tool) => selectEditorTool(tool)
   });
 
-  initImportModal({
+  importModalCtrl = initImportModal({
     onOpen: () => populateNinjaConfig(state.ninjaConfig),
+    onConfigSaved: (savedCfg) => {
+      state.ninjaConfig = savedCfg;
+      renderLivePill();
+    },
     onDataChanged: async () => {
       await loadSnapshot(false);
       toast('Directory data refreshed');
     }
   });
+}
+
+function connectLiveEvents() {
+  if (typeof EventSource === 'undefined' || liveEventSource) return;
+  try {
+    liveEventSource = new EventSource('/api/events');
+    liveEventSource.addEventListener('ninja-syncing', () => {
+      state.isSyncing = true;
+      renderLivePill();
+    });
+    liveEventSource.addEventListener('ninja-updated', async () => {
+      state.isSyncing = false;
+      await refreshLiveDataOnly();
+    });
+    liveEventSource.addEventListener('ninja-config', (ev) => {
+      try {
+        state.ninjaConfig = JSON.parse(ev.data);
+        populateNinjaConfig(state.ninjaConfig);
+      } catch {
+        // Ignore malformed event payload.
+      }
+      renderLivePill();
+    });
+    liveEventSource.addEventListener('ninja-error', (ev) => {
+      state.isSyncing = false;
+      try {
+        const data = JSON.parse(ev.data);
+        if (state.ninjaConfig) {
+          state.ninjaConfig.lastSyncError = data.error || 'Sync failed';
+          state.ninjaConfig.lastAttemptUtc = data.attemptedUtc || new Date().toISOString();
+          populateNinjaConfig(state.ninjaConfig);
+        }
+      } catch {
+        // Ignore malformed event payload.
+      }
+      renderLivePill();
+    });
+  } catch {
+    liveEventSource = null;
+  }
+}
+
+async function refreshLiveDataOnly() {
+  try {
+    const resp = await fetch('/api/snapshot');
+    if (!resp.ok) return;
+    const snap = await resp.json();
+    state.ninjaDevices = snap.ninjaDevices || [];
+    state.adUsers = snap.adUsers || [];
+    state.ninjaConfig = snap.ninjaConfig;
+    if (!saveTimer && snap.campus) {
+      state.campus = snap.campus;
+    }
+    rebuildIndexes();
+    populateNinjaConfig(state.ninjaConfig);
+    populateUnassignedLocationOptions();
+
+    const active = document.activeElement;
+    const inspectorBody = document.getElementById('inspectorBody');
+    const editingInspector = !!(active && inspectorBody?.contains(active) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName));
+    renderAll({ skipInspector: editingInspector });
+  } catch {
+    // Keep existing UI state if refresh fails temporarily.
+  }
 }
 
 async function loadSnapshot(firstLoad) {
@@ -210,6 +283,7 @@ export function resolveStation(st) {
     sourceLabel = 'Manual Entry';
   }
 
+  const alerts = Array.isArray(ninja?.alerts) ? ninja.alerts : [];
   return {
     ninjaDevice: ninja,
     adUser: ad,
@@ -220,7 +294,11 @@ export function resolveStation(st) {
     phone,
     extension,
     sourceLabel,
-    status: ninja ? ninja.status : 'Unlinked'
+    status: ninja ? ninja.status : 'Unlinked',
+    alerts,
+    alertCount: alerts.length,
+    needsReboot: !!ninja?.needsReboot,
+    maintenanceStatus: ninja?.maintenanceStatus || ''
   };
 }
 
@@ -380,14 +458,17 @@ function scheduleSave() {
 
 /* ==================== RENDERING ==================== */
 
-function renderAll() {
+function renderAll(opts = {}) {
   if (!state.campus) return;
   renderHeaderStats();
+  renderLivePill();
   renderSidebarBuildings();
   renderSidebarUnassigned();
   renderFloorHud();
   renderEditorControls();
-  renderInspectorDrawer();
+  if (!opts.skipInspector) {
+    renderInspectorDrawer();
+  }
 
   mapCtrl.render(
     state.campus,
@@ -405,17 +486,76 @@ function renderAll() {
 
 function renderHeaderStats() {
   const buildings = state.campus.buildings || [];
-  let stations = 0, online = 0;
+  let stations = 0, online = 0, totalAlerts = 0;
   for (const b of buildings) {
     for (const f of b.floors || []) {
       for (const st of f.stations || []) {
         stations++;
-        if (resolveStation(st).status === 'Online') online++;
+        const r = resolveStation(st);
+        if (r.status === 'Online') online++;
+        totalAlerts += r.alertCount || 0;
       }
     }
   }
+  const alertPart = totalAlerts > 0 ? ` · ${totalAlerts} Alert${totalAlerts === 1 ? '' : 's'}` : '';
   document.getElementById('headerStats').textContent =
-    `${buildings.length} Buildings · ${stations} Placed (${online} Online) · ${state.ninjaDevices.length} Ninja Devices · ${state.adUsers.length} AD Users`;
+    `${buildings.length} Buildings · ${stations} Placed (${online} Online${alertPart}) · ${state.ninjaDevices.length} Ninja · ${state.adUsers.length} AD`;
+}
+
+function renderLivePill() {
+  const pill = document.getElementById('liveSyncPill');
+  const txt = document.getElementById('liveSyncText');
+  const btn = document.getElementById('btnQuickSync');
+  if (!pill || !txt) return;
+
+  const cfg = state.ninjaConfig;
+  const hasCreds = !!(cfg?.clientId && cfg?.hasClientSecret);
+  const polling = hasCreds && (cfg?.pollIntervalMinutes || 0) > 0;
+
+  if (btn) btn.disabled = state.isSyncing || !hasCreds;
+
+  if (state.isSyncing) {
+    pill.className = 'live-pill syncing';
+    txt.textContent = 'Syncing...';
+    pill.title = 'NinjaOne sync in progress';
+    return;
+  }
+
+  if (cfg?.lastSyncError) {
+    pill.className = 'live-pill error';
+    txt.textContent = 'Sync Error';
+    pill.title = `NinjaOne sync error: ${cfg.lastSyncError}`;
+    return;
+  }
+
+  if (polling) {
+    pill.className = 'live-pill live';
+    const rel = cfg.lastSyncedUtc ? formatRelativeTime(cfg.lastSyncedUtc) : 'pending';
+    txt.textContent = `Live · ${rel}`;
+    pill.title = `Auto-syncing every ${cfg.pollIntervalMinutes} min${cfg.lastSyncedUtc ? ' (last: ' + new Date(cfg.lastSyncedUtc).toLocaleTimeString() + ')' : ''}. Click to configure.`;
+    return;
+  }
+
+  pill.className = 'live-pill off';
+  if (hasCreds && cfg?.lastSyncedUtc) {
+    txt.textContent = `Manual · ${formatRelativeTime(cfg.lastSyncedUtc)}`;
+    pill.title = 'Connected to NinjaOne (auto-sync off). Click to configure.';
+  } else {
+    txt.textContent = hasCreds ? 'API Ready' : 'Live Sync Off';
+    pill.title = 'Click to configure live NinjaOne API v2 sync.';
+  }
+}
+
+function formatRelativeTime(iso) {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return 'just now';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 15) return 'just now';
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ago`;
 }
 
 function renderSidebarBuildings() {
@@ -424,14 +564,20 @@ function renderSidebarBuildings() {
 
   for (const b of state.campus.buildings || []) {
     const isFocused = b.id === state.focusedBuildingId;
-    let deskCount = 0, onlineCount = 0;
+    let deskCount = 0, onlineCount = 0, alertCount = 0;
     for (const f of b.floors || []) {
       for (const st of f.stations || []) {
         deskCount++;
-        if (resolveStation(st).status === 'Online') onlineCount++;
+        const r = resolveStation(st);
+        if (r.status === 'Online') onlineCount++;
+        alertCount += r.alertCount || 0;
       }
     }
     const sortedFloors = [...(b.floors || [])].sort((a, z) => a.level - z.level);
+
+    const alertBadge = alertCount > 0
+      ? ` · <span class="pill pill-alert" style="font-size:10px;padding:1px 6px;">${alertCount} alert${alertCount === 1 ? '' : 's'}</span>`
+      : '';
 
     const card = document.createElement('div');
     card.className = 'bldg-card' + (isFocused ? ' active' : '');
@@ -442,7 +588,7 @@ function renderSidebarBuildings() {
       </div>
       <div class="bldg-addr">${esc(b.address || b.department || '')}</div>
       <div class="bldg-meta">
-        <span class="bldg-counts">${deskCount} workstations${deskCount ? ` · ${onlineCount} online` : ''}</span>
+        <span class="bldg-counts">${deskCount} workstations${deskCount ? ` · ${onlineCount} online` : ''}${alertBadge}</span>
         <div class="mini-floor-row">
           ${sortedFloors.map(f => `<button class="mini-floor-btn ${isFocused && state.activeFloorId === f.id ? 'active' : ''}" data-fl="${esc(f.id)}" type="button">${esc(f.shortLabel)}</button>`).join('')}
           <button class="mini-floor-btn" data-gear="1" type="button" title="Building settings">⚙</button>
@@ -883,6 +1029,29 @@ function bindGlobalUi() {
   document.getElementById('btnModeEditor').addEventListener('click', () => setMode('editor'));
   document.getElementById('btnEditorDone').addEventListener('click', () => setMode('map'));
 
+  document.getElementById('liveSyncPill')?.addEventListener('click', () => {
+    importModalCtrl?.openTab('mtab-ninja-api');
+  });
+
+  document.getElementById('btnQuickSync')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btnQuickSync');
+    if (btn) btn.disabled = true;
+    state.isSyncing = true;
+    renderLivePill();
+    try {
+      const resp = await fetch('/api/ninja/sync?mode=merge', { method: 'POST' });
+      const data = await readJsonSafe(resp);
+      if (!resp.ok) throw new Error(data.error || `Sync failed (HTTP ${resp.status})`);
+      await refreshLiveDataOnly();
+      toast(`NinjaOne synced: ${data.totalCount} devices, ${data.activeAlertCount || 0} alerts`);
+    } catch (err) {
+      toast(err.message || 'NinjaOne sync failed');
+    } finally {
+      state.isSyncing = false;
+      renderLivePill();
+    }
+  });
+
   document.querySelectorAll('.sidebar-tab').forEach(tab => {
     tab.addEventListener('click', () => {
       document.querySelectorAll('.sidebar-tab').forEach(t => t.classList.remove('active'));
@@ -1057,4 +1226,13 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+async function readJsonSafe(resp) {
+  const text = await resp.text();
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return { error: text.slice(0, 200) || `HTTP ${resp.status}` };
+  }
 }

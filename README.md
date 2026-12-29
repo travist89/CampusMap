@@ -10,7 +10,7 @@ No CAD blueprints or 3D building scans required: place buildings directly on sat
 
 - **2.5D Satellite Campus Map (MapLibre GL JS):** Zoom from campus view straight into multi-story buildings with extruded walls, color-coded rooms, clickable workstation pins, and an exploded **2.5D Stack** multi-floor view.
 - **Built-In Floor Plan Editor:** Draw rooms and snapped walls, drag workstations into place, upload a hallway fire-exit map or sketch as a **Tracing Overlay**, and drag unassigned NinjaOne devices straight onto desks.
-- **NinjaOne Integration (CSV & Live API v2):** Imports NinjaOne device exports (auto-matching `Location` tags to buildings) or syncs live via NinjaOne REST API v2 OAuth2. Automatically infers Online/Offline/Stale status and parses C: disk usage alerts.
+- **NinjaOne Integration (CSV & Live API v2):** Imports NinjaOne device exports (auto-matching `Location` tags to buildings) or runs live via **NinjaOne REST API v2** (read-only `monitoring` scope) with built-in background polling, real-time **Server-Sent Events (SSE)** map updates, automatic location discovery, active alerts on map pins, C: disk usage bars, reboot/maintenance badges, and one-click **Open in NinjaOne** links.
 - **Active Directory Integration:** Includes a zero-dependency PowerShell script (`scripts/Export-ADUsers.ps1` using RSAT or native Windows ADSI) to resolve logged-in usernames to full Name, Title, Department, Email, Phone/Ext, and Manager.
 - **Zero Build Toolchain:** Self-hosted ASP.NET Core (`.NET 10`) backend with zero external NuGet packages and modular ES6 frontend.
 
@@ -42,14 +42,35 @@ Never force-add files inside `data/` or commit exported CSVs/backups to a public
 
 ---
 
+## Live NinjaOne API v2 Setup (Read-Only)
+
+CampusMap polls NinjaOne over outbound HTTPS (no inbound firewall ports required) and pushes live updates to every open browser tab via SSE (`/api/events`).
+
+1. **Create a Read-Only API App in NinjaOne:**
+   - Go to **Administration → Apps → API → Client App IDs → Add**.
+   - Select **API Services (machine-to-machine)**.
+   - Name it `CampusMap Live Sync`.
+   - Under **Scopes**, check **Monitoring** only (read-only).
+   - Under **Allowed Grant Types**, check **Client Credentials**.
+   - Save and copy the **Client ID** and **Client Secret** (the secret is shown only once).
+2. **Connect in CampusMap:**
+   - Click the status pill in the top bar (or **Import & Sync → 3. NinjaOne API v2**).
+   - Pick your NinjaOne **Region** (`app.ninjarmm.com`, `us2.ninjarmm.com`, `ca.ninjarmm.com`, `eu.ninjarmm.com`, `oc.ninjarmm.com`, `jp.ninjarmm.com`, `fed.ninjarmm.com`, or Custom URL).
+   - Paste your **Client ID** and **Client Secret**, click **Test Connection** to verify and view your NinjaOne Location names.
+   - Choose an **Auto-Sync Interval** (recommended: **Every 5 minutes**), click **Save API Settings**, then **Sync Now**.
+
+> **Security note:** If you change the NinjaOne Instance URL to a different host without re-entering a Client Secret, CampusMap automatically clears the previously stored secret so credentials are never sent to another host.
+
+---
+
 ## Setup Workflow
 
 1. **Place & Align Your Buildings:**
-   - Click a building → **⚙** → set your **Organization/Building Name**, **Address** (click **Locate** to snap to exact satellite coordinates), and **NinjaOne Location** tag (so imported devices auto-match).
+   - Click a building → **⚙** → set your **Organization/Building Name**, **Address** (click **Locate** to snap to exact satellite coordinates), and **NinjaOne Location** tag (autocomplete lists discovered NinjaOne locations).
    - Click **Align Roof** to drag/resize/rotate the footprint right onto the satellite roof.
-2. **Import NinjaOne Devices:**
-   - Open **Import & Sync → 1. NinjaOne CSV** and drop your NinjaOne Devices CSV export (or configure live **NinjaOne API v2** under Tab 3).
-   - Devices whose `Location` matches a building are staged inside that building ready to drag into place; remaining devices appear in **Unassigned**.
+2. **Sync NinjaOne Devices:**
+   - Configure live **NinjaOne API v2** (recommended, see above) or drop a CSV export under **Import & Sync → 1. NinjaOne CSV**.
+   - Agent devices whose `Location` matches a building are staged inside that building ready to drag into place; mobile devices and unmatched assets appear in **Unassigned**.
 3. **Sync Active Directory Users:**
    - Run on any domain-joined Windows PC:
      ```powershell
