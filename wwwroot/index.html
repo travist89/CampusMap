@@ -45,6 +45,10 @@
           <button id="btnModeMap" class="mode-btn active" type="button">2.5D Map</button>
           <button id="btnModeEditor" class="mode-btn" type="button">Floor Plan Editor</button>
         </div>
+        <div class="label-switch" role="group" aria-label="Workstation marker labels" title="Toggle workstation labels between Hostnames and Usernames">
+          <button id="btnLabelHost" class="label-btn active" data-label-mode="hostname" type="button">Hostnames</button>
+          <button id="btnLabelUser" class="label-btn" data-label-mode="username" type="button">Usernames</button>
+        </div>
         <div class="live-sync-wrap">
           <button id="liveSyncPill" class="live-pill off" type="button" title="Configure live NinjaOne sync">
             <span class="live-dot"></span>
@@ -60,7 +64,7 @@
           </svg>
           Import &amp; Sync
         </button>
-        <div id="saveBadge" class="save-badge saved">Saved</div>
+        <button id="saveBadge" class="save-badge saved" type="button" title="All changes saved to data/campus.json">Saved ✓</button>
       </div>
     </header>
 
@@ -196,6 +200,7 @@
               <button id="btnEditorUndo" class="btn btn-ghost btn-xs" type="button" title="Undo (Ctrl+Z)">Undo</button>
               <button id="btnEditorTracing" class="btn btn-secondary btn-xs" type="button" title="Upload hallway exit map or sketch to trace over">Tracing Overlay</button>
               <button id="btnEditorDelete" class="btn btn-danger-ghost btn-xs" type="button" title="Delete selected item (Del)">Delete</button>
+              <button id="editorSaveBadge" class="save-badge editor-save-badge saved" type="button" title="All changes saved to data/campus.json">Saved ✓</button>
               <button id="btnEditorDone" class="btn btn-primary btn-xs" type="button">View in 2.5D Map</button>
             </div>
           </div>

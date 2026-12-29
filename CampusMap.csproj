@@ -6,4 +6,8 @@
     <RootNamespace>CampusMap</RootNamespace>
     <AssemblyName>CampusMap</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <Content Remove="data\**" />
+    <None Remove="data\**" />
+  </ItemGroup>
 </Project>

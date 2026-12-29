@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using CampusMap.Models;
 
@@ -85,9 +86,24 @@ public class DataStore
 
     public async Task<CampusData> SaveCampusAsync(CampusData campus)
     {
+        ArgumentNullException.ThrowIfNull(campus);
+        campus.Buildings ??= [];
+
         await _lock.WaitAsync();
         try
         {
+            if (File.Exists(_campusPath) && new FileInfo(_campusPath).Length > 2)
+            {
+                try
+                {
+                    File.Copy(_campusPath, _campusPath + ".bak", overwrite: true);
+                }
+                catch
+                {
+                    // Best-effort rolling backup; never block saving campus.json.
+                }
+            }
+
             campus.UpdatedAtUtc = DateTime.UtcNow;
             WriteJsonSync(_campusPath, campus);
             return campus;
@@ -197,12 +213,24 @@ public class DataStore
                 bldgByLoc[b.Code.Trim()] = b;
         }
 
+        // Track stale hostnames so they stay grouped in the virtual Stale Annex instead of real floor plans
+        var staleHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dev in devices)
+        {
+            if (!string.IsNullOrWhiteSpace(dev.Hostname) &&
+                string.Equals(dev.Status, "Stale", StringComparison.OrdinalIgnoreCase))
+            {
+                staleHosts.Add(dev.Hostname.Trim());
+            }
+        }
+
         // Group newly-eligible workstation/agent devices by matched building
         var toPlaceByBldg = new Dictionary<string, List<NinjaDevice>>();
         foreach (var dev in devices)
         {
             if (string.IsNullOrWhiteSpace(dev.Hostname)) continue;
             if (placedHosts.Contains(dev.Hostname)) continue;
+            if (string.Equals(dev.Status, "Stale", StringComparison.OrdinalIgnoreCase)) continue;
 
             // Only auto-place Agent workstations (Desktops, Laptops, Servers) whose Location maps to a building.
             // Mobile devices (iPads/iPhones/Android), IT Storage, and Unknown stay tidy in the Unassigned tray!
@@ -236,7 +264,7 @@ public class DataStore
 
             double usableW = Math.Max(8, b.WidthMeters - 4.0);
             double usableD = Math.Max(6, b.DepthMeters - 4.0);
-            int existingCount = floor.Stations.Count;
+            int existingCount = floor.Stations.Count(s => string.IsNullOrWhiteSpace(s.Hostname) || !staleHosts.Contains(s.Hostname.Trim()));
             int totalSlots = existingCount + ordered.Count;
 
             int cols = Math.Max(2, (int)Math.Ceiling(Math.Sqrt(totalSlots * (usableW / usableD))));
@@ -512,10 +540,44 @@ public class DataStore
 
     private static void WriteJsonSync<T>(string path, T value)
     {
-        var tmp = path + ".tmp";
+        var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
         var json = JsonSerializer.Serialize(value, JsonOpts);
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, path, overwrite: true);
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var sw = new StreamWriter(fs, new UTF8Encoding(false)))
+            {
+                sw.Write(json);
+                sw.Flush();
+                fs.Flush(flushToDisk: true);
+            }
+
+            const int maxAttempts = 4;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                try
+                {
+                    File.Move(tmp, path, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < maxAttempts)
+                {
+                    Thread.Sleep(40 * attempt);
+                }
+            }
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmp)) File.Delete(tmp);
+            }
+            catch
+            {
+                // Ignore temp cleanup failure.
+            }
+            throw;
+        }
     }
 
     private static List<Wall> BoxWalls(string prefix, double w, double d)

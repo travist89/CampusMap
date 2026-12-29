@@ -23,7 +23,7 @@ export class MapViewController {
     this.interiorMarkers = [];
     this.alignHandleMarker = null;
 
-    this.lastCampus = null;
+    this.lastBuildings = [];
     this.focusedBuildingId = null;
     this.activeFloorId = null;
     this.selectedEntityId = null;
@@ -79,8 +79,8 @@ export class MapViewController {
       this.ready = true;
       this.ensureLayers();
       this.wireMapInteractions();
-      if (this.lastCampus) {
-        this.render(this.lastCampus, this.focusedBuildingId, this.activeFloorId, this.selectedEntityId);
+      if (this.lastBuildings.length) {
+        this.render(this.lastBuildings, this.focusedBuildingId, this.activeFloorId, this.selectedEntityId);
       }
     });
   }
@@ -93,8 +93,8 @@ export class MapViewController {
 
   setStackMode(enabled) {
     this.stackMode = enabled;
-    if (this.lastCampus) {
-      this.render(this.lastCampus, this.focusedBuildingId, this.activeFloorId, this.selectedEntityId);
+    if (this.lastBuildings.length) {
+      this.render(this.lastBuildings, this.focusedBuildingId, this.activeFloorId, this.selectedEntityId);
     }
     if (enabled && this.map) {
       this.map.easeTo({ pitch: 62, duration: 450 });
@@ -132,7 +132,7 @@ export class MapViewController {
       type: 'line',
       source: 'buildings-shell',
       paint: {
-        'line-color': ['case', ['get', 'isFocused'], '#38bdf8', '#ffffff'],
+        'line-color': ['case', ['get', 'isFocused'], '#38bdf8', ['get', 'isVirtualStaleAnnex'], '#fbbf24', '#ffffff'],
         'line-width': ['case', ['get', 'isFocused'], 3, 1.5],
         'line-opacity': 0.9
       }
@@ -257,13 +257,14 @@ export class MapViewController {
 
     // Automatic zoom-in / zoom-out building focus
     m.on('moveend', () => {
-      if (!this.lastCampus || this.placingNewBuilding || this.aligningBuildingId) return;
+      if (!this.lastBuildings.length || this.placingNewBuilding || this.aligningBuildingId) return;
       const z = m.getZoom();
       if (z >= 18.6 && !this.focusedBuildingId) {
         const c = m.getCenter();
         let nearest = null;
         let bestDist = Infinity;
-        for (const b of this.lastCampus.buildings || []) {
+        for (const b of this.lastBuildings) {
+          if (b.isVirtualStaleAnnex) continue;
           const d = Math.hypot((b.origin.lng - c.lng) * 85000, (b.origin.lat - c.lat) * 111320);
           if (d < 45 && d < bestDist) {
             bestDist = d;
@@ -364,27 +365,39 @@ export class MapViewController {
     }
   }
 
-  render(campus, focusedBuildingId, activeFloorId, selectedEntityId) {
-    this.lastCampus = campus;
+  render(buildingsOrCampus, focusedBuildingId, activeFloorId, selectedEntityId) {
+    const buildings = Array.isArray(buildingsOrCampus)
+      ? buildingsOrCampus
+      : (buildingsOrCampus?.buildings || []);
+    this.lastBuildings = buildings;
     this.focusedBuildingId = focusedBuildingId;
     this.activeFloorId = activeFloorId;
     this.selectedEntityId = selectedEntityId;
 
-    if (!this.map || !this.ready || !campus) return;
+    if (!this.map || !this.ready) return;
 
     this.map.getSource('buildings-shell').setData(
-      buildBuildingsShellGeoJson(campus, focusedBuildingId)
+      buildBuildingsShellGeoJson(buildings, focusedBuildingId)
     );
 
-    // Building Pins (for unfocused buildings)
+    // Building Pins (for unfocused buildings & virtual stale annexes)
     this.clearMarkers(this.buildingMarkers);
-    for (const b of campus.buildings || []) {
+    for (const b of buildings) {
       if (b.id === focusedBuildingId) continue;
       const el = document.createElement('div');
-      el.className = 'bldg-pin';
-      const floorsCount = (b.floors || []).length;
-      const deskCount = (b.floors || []).reduce((sum, f) => sum + (f.stations || []).length, 0);
-      el.innerHTML = `<span class="color-dot" style="background:${b.color || '#2563eb'}"></span><span>${escapeHtml(b.name)}</span><span class="bldg-pin-sub">${floorsCount}F · ${deskCount}</span>`;
+      if (b.isVirtualStaleAnnex) {
+        const deskCount = (b.floors || []).reduce((sum, f) => sum + (f.stations || []).length, 0);
+        el.className = 'bldg-pin bldg-pin-stale';
+        el.innerHTML = `<span class="color-dot" style="background:#f59e0b"></span><span>Stale (&gt;30d)</span><span class="bldg-pin-sub">${deskCount}</span>`;
+        el.title = `${b.name} — ${deskCount} workstation(s) offline >30 days`;
+      } else {
+        el.className = 'bldg-pin';
+        const floorsCount = (b.floors || []).length;
+        const deskCount = (b.floors || []).reduce((sum, f) => {
+          return sum + (f.stations || []).filter(st => this.cb.resolveStation(st)?.status !== 'Stale').length;
+        }, 0);
+        el.innerHTML = `<span class="color-dot" style="background:${b.color || '#2563eb'}"></span><span>${escapeHtml(b.name)}</span><span class="bldg-pin-sub">${floorsCount}F · ${deskCount}</span>`;
+      }
       el.addEventListener('click', (ev) => {
         ev.stopPropagation();
         this.cb.onSelectBuilding(b.id, true);
@@ -396,12 +409,14 @@ export class MapViewController {
     }
 
     // Active Building 2.5D Interior
-    const focusedBldg = (campus.buildings || []).find(b => b.id === focusedBuildingId) || null;
+    const focusedBldg = buildings.find(b => b.id === focusedBuildingId) || null;
+    const isStaleAnnex = !!focusedBldg?.isVirtualStaleAnnex;
     const interior = buildInteriorGeoJson(
       focusedBldg,
       activeFloorId,
       this.stackMode,
-      (st) => this.cb.resolveStation(st)
+      (st) => this.cb.resolveStation(st),
+      { filterStation: (st, resolved) => isStaleAnnex || resolved?.status !== 'Stale' }
     );
 
     this.map.getSource('interior-plates').setData(interior.floorPlates);
@@ -417,6 +432,7 @@ export class MapViewController {
       if (floor) {
         for (const st of floor.stations || []) {
           const resolved = this.cb.resolveStation(st);
+          if (!isStaleAnnex && resolved.status === 'Stale') continue;
           const el = document.createElement('div');
           const isGear = st.kind === 'printer' || st.kind === 'kiosk' || st.kind === 'av';
           const statusClass =
@@ -427,14 +443,17 @@ export class MapViewController {
 
           const hasAlert = (resolved.alertCount || 0) > 0;
           el.className = `map-pin ${statusClass}` + (hasAlert ? ' has-alert' : '') + (selectedEntityId === st.id ? ' selected' : '');
-          const shortText = resolved.shortPinLabel || resolved.displayName || st.hostname || st.label;
+          const shortText = this.cb.getStationMapLabel
+            ? this.cb.getStationMapLabel(st, resolved)
+            : (st.hostname || st.label || resolved.displayName);
           const alertBadge = hasAlert ? `<span class="pin-alert-badge" title="${resolved.alertCount} active NinjaOne alert(s)">!${resolved.alertCount}</span>` : '';
           el.innerHTML = `<span class="pin-dot"></span><span>${escapeHtml(shortText)}</span>${alertBadge}`;
           const tipParts = [
             st.hostname || st.label,
-            resolved.displayName,
+            resolved.displayName && resolved.displayName !== st.hostname ? resolved.displayName : '',
             resolved.ninjaDevice?.model,
             resolved.status,
+            resolved.ninjaDevice?.lastContact ? `Last online: ${resolved.ninjaDevice.lastContact}` : '',
             resolved.needsReboot ? 'Needs Reboot' : '',
             resolved.maintenanceStatus ? `Maintenance: ${resolved.maintenanceStatus}` : '',
             hasAlert ? `${resolved.alertCount} alert(s): ${resolved.alerts.map(a => a.conditionName || a.subject || a.sourceType || a.message).filter(Boolean).slice(0, 2).join('; ')}` : ''

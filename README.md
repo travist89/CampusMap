@@ -8,8 +8,8 @@ No CAD blueprints or 3D building scans required: place buildings directly on sat
 
 ## Features
 
-- **2.5D Satellite Campus Map (MapLibre GL JS):** Zoom from campus view straight into multi-story buildings with extruded walls, color-coded rooms, clickable workstation pins, and an exploded **2.5D Stack** multi-floor view.
-- **Built-In Floor Plan Editor:** Draw rooms and snapped walls, drag workstations into place, upload a hallway fire-exit map or sketch as a **Tracing Overlay**, and drag unassigned NinjaOne devices straight onto desks.
+- **2.5D Satellite Campus Map (MapLibre GL JS):** Zoom from campus view straight into multi-story buildings with extruded walls, color-coded rooms, clickable workstation pins, a **Hostnames / Usernames** label toggle (persisted in `localStorage`), virtual **Stale (>30d Offline)** annex boxes per site, and an exploded **2.5D Stack** multi-floor view.
+- **Built-In Floor Plan Editor:** Draw rooms and snapped walls, drag workstations into place, upload a hallway fire-exit map or sketch as a **Tracing Overlay**, drag unassigned NinjaOne devices straight onto desks, and monitor a live **Saved ✓ / Saving... / ● Unsaved** indicator backed by serialized auto-save.
 - **NinjaOne Integration (CSV & Live API v2):** Imports NinjaOne device exports (auto-matching `Location` tags to buildings) or runs live via **NinjaOne REST API v2** (read-only `monitoring` scope) with built-in background polling, real-time **Server-Sent Events (SSE)** map updates, automatic location discovery, active alerts on map pins, C: disk usage bars, reboot/maintenance badges, and one-click **Open in NinjaOne** links.
 - **Active Directory Integration:** Includes a zero-dependency PowerShell script (`scripts/Export-ADUsers.ps1` using RSAT or native Windows ADSI) to resolve logged-in usernames to full Name, Title, Department, Email, Phone/Ext, and Manager.
 - **Zero Build Toolchain:** Self-hosted ASP.NET Core (`.NET 10`) backend with zero external NuGet packages and modular ES6 frontend.
@@ -78,3 +78,19 @@ CampusMap polls NinjaOne over outbound HTTPS (no inbound firewall ports required
      ```
 4. **Draw Real Walls & Drag Desks into Place:**
    - Open **Floor Plan Editor**, trace rooms/walls (optionally over a reference image), drag workstations to their desks, and use **Building & Floor (quick move)** in the Inspector to move desks across floors.
+
+---
+
+## Deploying to IIS (Preserving `data/`)
+
+Use `deploy.ps1` to publish code updates safely to an IIS folder without overwriting `data/campus.json`, NinjaOne configs, AD records, or uploaded tracing images. It drops `app_offline.htm` while mirroring files with `robocopy /MIR /XD data /XF app_offline.htm` and always removes `app_offline.htm` afterward.
+
+```powershell
+# Preview changes without modifying the server
+.\deploy.ps1 -TargetPath "\\iis-server\c$\inetpub\CampusMap" -WhatIfDeploy
+
+# Deploy, stop/restart the IIS App Pool cleanly via WinRM, and verify health
+.\deploy.ps1 -TargetPath "\\iis-server\c$\inetpub\CampusMap\app" -IisServer "iis-server" -AppPoolName "CampusMap" -HealthUrl "http://iis-server:8081/api/health"
+```
+
+You can also set `$env:CAMPUSMAP_DEPLOY_PATH`, `$env:CAMPUSMAP_HEALTH_URL`, `$env:CAMPUSMAP_IIS_SERVER`, and `$env:CAMPUSMAP_APP_POOL` (or keep a gitignored `deploy.local.ps1` wrapper) so no server names or internal paths ever enter Git history.

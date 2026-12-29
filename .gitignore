@@ -17,6 +17,11 @@ ad-users.json
 # .NET build outputs & local machine paths
 bin/
 obj/
+.publish-staging/
+publish/
+*.local.ps1
+*.local.bat
+*.local.md
 *.user
 *.suo
 *.cache

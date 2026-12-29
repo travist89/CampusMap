@@ -17,10 +17,17 @@ export function renderInspector(container, titleEl, state, ctx, actions) {
     return;
   }
 
-  const building = (state.campus.buildings || []).find(b => b.id === selection.buildingId);
+  const building = actions.getBuilding
+    ? actions.getBuilding(selection.buildingId)
+    : (state.campus.buildings || []).find(b => b.id === selection.buildingId);
   if (!building) return;
 
   if (selection.type === 'building') {
+    if (building.isVirtualStaleAnnex) {
+      const parentB = (state.campus.buildings || []).find(b => b.id === building.parentBuildingId);
+      if (parentB) renderBuildingInspector(container, titleEl, parentB, state, actions);
+      return;
+    }
     renderBuildingInspector(container, titleEl, building, state, actions);
     return;
   }
@@ -30,7 +37,30 @@ export function renderInspector(container, titleEl, state, ctx, actions) {
 
   if (selection.type === 'station') {
     const station = (floor.stations || []).find(s => s.id === selection.id);
-    if (station) renderStationInspector(container, titleEl, building, floor, station, state, actions);
+    if (!station) return;
+
+    if (building.isVirtualStaleAnnex && station._staleRef) {
+      if (station._staleRef.kind === 'placed') {
+        const realB = (state.campus.buildings || []).find(b => b.id === station._staleRef.realBuildingId);
+        const realF = realB ? (realB.floors || []).find(f => f.id === station._staleRef.realFloorId) : null;
+        const realSt = realF ? (realF.stations || []).find(s => s.id === station._staleRef.stationId) : null;
+        if (realB && realF && realSt) {
+          const bannerHtml = `
+            <div class="insp-stale-banner">
+              <strong>Stale (&gt;30d Offline) Annex</strong><br/>
+              Grouped here temporarily because NinjaOne reports it offline for more than 30 days.
+              Its saved desk on <strong>${esc(realB.name)} · ${esc(realF.shortLabel || 'F' + realF.level)}</strong> is preserved and it will return automatically once back online.
+            </div>`;
+          renderStationInspector(container, titleEl, realB, realF, realSt, state, actions, bannerHtml);
+          return;
+        }
+      } else if (station._staleRef.kind === 'unplaced') {
+        renderUnplacedStaleInspector(container, titleEl, building, station, state, actions);
+        return;
+      }
+    }
+
+    renderStationInspector(container, titleEl, building, floor, station, state, actions, '');
   } else if (selection.type === 'room') {
     const rm = (floor.rooms || []).find(r => r.id === selection.id);
     if (rm) renderRoomInspector(container, titleEl, building, floor, rm, actions);
@@ -40,7 +70,90 @@ export function renderInspector(container, titleEl, state, ctx, actions) {
   }
 }
 
-function renderStationInspector(container, titleEl, building, floor, st, state, actions) {
+function renderUnplacedStaleInspector(container, titleEl, annexBldg, vst, state, actions) {
+  const resolved = actions.resolveStation(vst);
+  const ninja = resolved.ninjaDevice;
+  const ad = resolved.adUser;
+  const parentB = (state.campus.buildings || []).find(b => b.id === vst._staleRef?.parentBuildingId);
+  const roleBadge = ninja?.deviceType || 'Workstation';
+  titleEl.innerHTML = `<span>${esc(roleBadge)}</span> <span class="pill pill-stale">Stale (&gt;30d)</span>`;
+
+  const initials = getInitials(resolved.displayName || vst.hostname || vst.label);
+  const osText = [
+    (ninja?.osName || '').replace(/^Microsoft\s+/i, '').replace(/\s+Edition$/i, ''),
+    ninja?.osReleaseId
+  ].filter(Boolean).join(' ');
+  const diskPct = ninja?.diskUsagePct;
+  const diskClass = diskPct >= 92 ? 'crit' : diskPct >= 80 ? 'warn' : '';
+  const diskHtml = ninja?.diskSummary ? `
+    <div class="disk-bar-wrap">
+      <div class="card-row"><span class="kv-key">Storage</span><span class="kv-val">${esc(ninja.diskSummary)}</span></div>
+      ${diskPct != null ? `<div class="disk-bar-track"><div class="disk-bar-fill ${diskClass}" style="width:${Math.min(100, diskPct)}%"></div></div>` : ''}
+    </div>` : '';
+  const baseUrl = (state.ninjaConfig?.baseUrl || '').replace(/\/+$/, '');
+  const ninjaLink = (ninja?.ninjaDeviceId && baseUrl)
+    ? `${baseUrl}/#/deviceDashboard/${encodeURIComponent(ninja.ninjaDeviceId)}/overview`
+    : '';
+
+  container.innerHTML = `
+    <div class="insp-stale-banner">
+      <strong>Unplaced Stale (&gt;30d Offline) Device</strong><br/>
+      Matched to <strong>${esc(parentB?.name || annexBldg.parentBuildingName || 'this site')}</strong> via NinjaOne location tag.
+      It is held in this virtual annex so it doesn't clutter the real floor plan until it comes back online.
+    </div>
+
+    <div class="insp-card hero">
+      <div class="insp-section-title">
+        <span>Last Known Person</span>
+        ${resolved.sourceLabel ? `<span class="pill pill-live">${esc(resolved.sourceLabel)}</span>` : ''}
+      </div>
+      <div class="user-hero">
+        <div class="avatar">${esc(initials)}</div>
+        <div>
+          <div class="user-name">${esc(resolved.displayName || vst.hostname)}</div>
+          <div class="user-role">${esc([resolved.title, resolved.department].filter(Boolean).join(' · ') || (ninja?.lastLoggedInUser ? 'Last Login: ' + ninja.lastLoggedInUser : 'No AD profile matched'))}</div>
+        </div>
+      </div>
+      <div class="user-contact">
+        ${ad?.email ? `<a href="mailto:${esc(ad.email)}">${esc(ad.email)}</a>` : ''}
+        ${resolved.phone ? `<span>📞 ${esc(resolved.phone)}${resolved.extension ? ' x' + esc(resolved.extension) : ''}</span>` : (resolved.extension ? `<span>📞 Ext. ${esc(resolved.extension)}</span>` : '')}
+      </div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title">
+        <span>NinjaOne Workstation Data</span>
+        <span class="pill pill-stale">● Stale (&gt;30d)</span>
+      </div>
+      <div class="kv-grid">
+        <div class="kv-key">Hostname</div><div class="kv-val mono">${esc(vst.hostname || '—')}</div>
+        <div class="kv-key">Display Name</div><div class="kv-val">${esc(ninja?.displayName || '—')}</div>
+        <div class="kv-key">Last Login</div><div class="kv-val mono">${esc(ninja?.lastLoggedInUser || '—')}</div>
+        <div class="kv-key">Ninja Location</div><div class="kv-val">${esc(ninja?.locationTag || '—')}</div>
+        <div class="kv-key">Make / Model</div><div class="kv-val">${esc([ninja?.manufacturer, ninja?.model].filter(Boolean).join(' ') || '—')}</div>
+        <div class="kv-key">Serial / Tag</div><div class="kv-val mono">${esc(ninja?.serialNumber || '—')}</div>
+        <div class="kv-key">IPv4 Address</div><div class="kv-val mono">${esc(ninja?.ipAddress || '—')}</div>
+        ${ninja?.macAddress ? `<div class="kv-key">MAC</div><div class="kv-val mono">${esc(ninja.macAddress)}</div>` : ''}
+        <div class="kv-key">OS</div><div class="kv-val">${esc(osText || '—')}</div>
+        <div class="kv-key">CPU / RAM</div><div class="kv-val">${esc([ninja?.cpu, ninja?.ramGb].filter(Boolean).join(' · ') || '—')}</div>
+        <div class="kv-key">Last Online</div><div class="kv-val">${esc(ninja?.lastContact || '—')}</div>
+      </div>
+      ${diskHtml}
+      ${ninjaLink ? `<div style="margin-top:10px;"><a class="btn btn-secondary btn-sm" href="${esc(ninjaLink)}" target="_blank" rel="noopener noreferrer">Open in NinjaOne ↗</a></div>` : ''}
+    </div>
+
+    ${parentB ? `
+      <div style="display:flex;justify-content:flex-end;">
+        <button id="btnPlaceUnplacedStale" class="btn btn-secondary btn-sm" type="button">Place in Real Building Anyway</button>
+      </div>` : ''}
+  `;
+
+  container.querySelector('#btnPlaceUnplacedStale')?.addEventListener('click', () => {
+    actions.placeUnplacedStaleDevice?.(parentB.id, vst._staleRef.hostname);
+  });
+}
+
+function renderStationInspector(container, titleEl, building, floor, st, state, actions, bannerHtml = '') {
   const resolved = actions.resolveStation(st);
   const allNinja = state.ninjaDevices || [];
   const ninja = resolved.ninjaDevice;
@@ -116,7 +229,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
       `).join('')}
     </div>` : '';
 
-  container.innerHTML = `
+  container.innerHTML = `${bannerHtml}
     <div class="insp-card hero">
       <div class="insp-section-title">
         <span>Assigned Person</span>
@@ -249,6 +362,9 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
   const bindVal = (id, fn) => {
     const el = container.querySelector('#' + id);
     if (!el) return;
+    if (['INPUT', 'TEXTAREA'].includes(el.tagName) && el.type !== 'checkbox') {
+      el.addEventListener('input', () => actions.onDirty?.());
+    }
     el.addEventListener('change', () => { fn(el.type === 'checkbox' ? el.checked : el.value); actions.onMutate(); });
   };
 
@@ -345,6 +461,9 @@ function renderRoomInspector(container, titleEl, building, floor, rm, actions) {
     <button id="btnDeleteRoom" class="btn btn-danger-ghost btn-sm" type="button">Delete Room</button>
   `;
 
+  ['inspRmName', 'inspRmNum', 'inspRmDept'].forEach(id => {
+    container.querySelector('#' + id)?.addEventListener('input', () => actions.onDirty?.());
+  });
   container.querySelector('#inspRmName')?.addEventListener('change', e => { rm.name = e.target.value.trim(); actions.onMutate(); });
   container.querySelector('#inspRmNum')?.addEventListener('change', e => { rm.roomNumber = e.target.value.trim(); actions.onMutate(); });
   container.querySelector('#inspRmDept')?.addEventListener('change', e => { rm.department = e.target.value.trim(); actions.onMutate(); });
@@ -382,6 +501,9 @@ function renderWallInspector(container, titleEl, building, floor, wl, actions) {
     </div>
     <button id="btnDeleteWall" class="btn btn-danger-ghost btn-sm" type="button">Delete Wall</button>
   `;
+  ['inspWlH', 'inspWlT'].forEach(id => {
+    container.querySelector('#' + id)?.addEventListener('input', () => actions.onDirty?.());
+  });
   container.querySelector('#inspWlKind')?.addEventListener('change', e => { wl.kind = e.target.value; actions.onMutate(); });
   container.querySelector('#inspWlH')?.addEventListener('change', e => { wl.height = Number(e.target.value) || 2.5; actions.onMutate(); });
   container.querySelector('#inspWlT')?.addEventListener('change', e => { wl.thickness = Number(e.target.value) || 0.18; actions.onMutate(); });
@@ -459,7 +581,12 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
   `;
 
   const bindVal = (id, fn) => {
-    container.querySelector('#' + id)?.addEventListener('change', e => { fn(e.target.value); actions.onMutate(); });
+    const el = container.querySelector('#' + id);
+    if (!el) return;
+    if (['INPUT', 'TEXTAREA'].includes(el.tagName) && el.type !== 'color') {
+      el.addEventListener('input', () => actions.onDirty?.());
+    }
+    el?.addEventListener('change', e => { fn(e.target.value); actions.onMutate(); });
   };
   bindVal('inspBName', v => b.name = v.trim() || 'Building');
   bindVal('inspBCode', v => b.code = v.trim() || 'BLDG');
@@ -505,8 +632,12 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
   container.querySelectorAll('[data-del-fl]').forEach(btn => {
     btn.addEventListener('click', () => {
       if (!confirm('Delete this floor and its desks/walls?')) return;
-      b.floors = b.floors.filter(f => f.id !== btn.dataset.delFl);
-      actions.onMutate();
+      if (actions.deleteFloor) {
+        actions.deleteFloor(b.id, btn.dataset.delFl);
+      } else {
+        b.floors = b.floors.filter(f => f.id !== btn.dataset.delFl);
+        actions.onMutate();
+      }
     });
   });
 }

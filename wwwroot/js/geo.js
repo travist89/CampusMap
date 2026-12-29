@@ -101,12 +101,16 @@ export function polygonCentroidLocal(pts) {
   return [sx / pts.length, sy / pts.length];
 }
 
-export function buildBuildingsShellGeoJson(campus, focusedBuildingId) {
+export function buildBuildingsShellGeoJson(buildingsOrCampus, focusedBuildingId) {
+  const list = Array.isArray(buildingsOrCampus)
+    ? buildingsOrCampus
+    : (buildingsOrCampus?.buildings || []);
   const features = [];
-  for (const b of campus.buildings || []) {
+  for (const b of list) {
     const ring = localPolygonToGeoRing(b, getBuildingFootprintLocal(b));
     const storyCount = Math.max(1, (b.floors || []).length);
-    const totalHeight = storyCount * (b.floorHeightMeters || 3.8);
+    const isVirtualStaleAnnex = !!b.isVirtualStaleAnnex;
+    const totalHeight = isVirtualStaleAnnex ? 2.6 : storyCount * (b.floorHeightMeters || 3.8);
     const isFocused = b.id === focusedBuildingId;
 
     features.push({
@@ -118,7 +122,8 @@ export function buildBuildingsShellGeoJson(campus, focusedBuildingId) {
         color: b.color || '#2563eb',
         height: isFocused ? 0.12 : totalHeight,
         base: 0,
-        isFocused
+        isFocused,
+        isVirtualStaleAnnex
       },
       geometry: {
         type: 'Polygon',
@@ -129,7 +134,7 @@ export function buildBuildingsShellGeoJson(campus, focusedBuildingId) {
   return { type: 'FeatureCollection', features };
 }
 
-export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolveStationFn) {
+export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolveStationFn, options = {}) {
   const floorPlates = [];
   const rooms = [];
   const roomLabels = [];
@@ -152,6 +157,8 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
     : sortedFloors.filter(f => f.id === activeFloorId);
 
   const footprintRing = localPolygonToGeoRing(building, getBuildingFootprintLocal(building));
+  const isStaleAnnex = !!building.isVirtualStaleAnnex;
+  const filterStation = typeof options?.filterStation === 'function' ? options.filterStation : null;
 
   floorsToRender.forEach((floor, idx) => {
     const isActive = floor.id === activeFloorId;
@@ -165,7 +172,7 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
         shortLabel: floor.shortLabel || `L${floor.level}`,
         base: baseElev,
         height: slabTop,
-        color: isActive ? '#f8fafc' : '#cbd5e1',
+        color: isActive ? (isStaleAnnex ? '#fffbeb' : '#f8fafc') : '#cbd5e1',
         opacity: isActive ? 0.96 : 0.72
       },
       geometry: { type: 'Polygon', coordinates: [footprintRing] }
@@ -229,6 +236,7 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
     // Lightweight 2.5D extruded blocks for workstations
     for (const st of floor.stations || []) {
       const resolved = resolveStationFn ? resolveStationFn(st) : null;
+      if (filterStation && !filterStation(st, resolved)) continue;
       const isGear = st.kind === 'printer' || st.kind === 'kiosk' || st.kind === 'av';
       const color =
         isGear ? '#7c3aed' :

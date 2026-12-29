@@ -33,10 +33,22 @@ export class FloorEditorController {
     this.bindEvents();
   }
 
+  ensureFloorArrays() {
+    if (!this.floor) return;
+    if (!Array.isArray(this.floor.rooms)) this.floor.rooms = [];
+    if (!Array.isArray(this.floor.walls)) this.floor.walls = [];
+    if (!Array.isArray(this.floor.stations)) this.floor.stations = [];
+  }
+
+  isStationVisible(st) {
+    return this.cb.resolveStation(st)?.status !== 'Stale';
+  }
+
   setContext(building, floor, selected) {
     const changedFloor = this.floor?.id !== floor?.id || this.building?.id !== building?.id;
     this.building = building;
     this.floor = floor;
+    this.ensureFloorArrays();
     if (selected !== undefined) this.selected = selected;
     if (changedFloor) {
       this.undoStack = [];
@@ -108,6 +120,7 @@ export class FloorEditorController {
 
   deleteSelected() {
     if (!this.floor || !this.selected) return false;
+    this.ensureFloorArrays();
     this.pushUndo();
     const { type, id } = this.selected;
     if (type === 'station') {
@@ -271,10 +284,13 @@ export class FloorEditorController {
   }
 
   handleDropHostname(hostname, wx, wy) {
+    if (!this.floor) return;
+    this.ensureFloorArrays();
     this.pushUndo();
     let nearest = null;
     let bestD = 1.6;
-    for (const st of this.floor.stations || []) {
+    for (const st of this.floor.stations) {
+      if (!this.isStationVisible(st)) continue;
       const d = Math.hypot(st.x - wx, st.y - wy);
       if (d < bestD) {
         bestD = d;
@@ -318,6 +334,7 @@ export class FloorEditorController {
 
   onMouseDown(e) {
     if (!this.floor) return;
+    this.ensureFloorArrays();
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -456,6 +473,7 @@ export class FloorEditorController {
 
     const dx = w.x - ds.startW.x;
     const dy = w.y - ds.startW.y;
+    const wasMoved = ds.moved;
     if (Math.hypot(dx, dy) > 0.08) ds.moved = true;
 
     if (ds.kind === 'move-station') {
@@ -463,6 +481,7 @@ export class FloorEditorController {
       if (st) {
         st.x = this.snap(ds.orig.x + dx);
         st.y = this.snap(ds.orig.y + dy);
+        if (st.x !== ds.orig.x || st.y !== ds.orig.y) ds.moved = true;
       }
     } else if (ds.kind === 'move-wall') {
       const wl = this.floor.walls.find(x => x.id === ds.id);
@@ -473,6 +492,7 @@ export class FloorEditorController {
         wl.y1 = ds.orig.y1 + sdy;
         wl.x2 = ds.orig.x2 + sdx;
         wl.y2 = ds.orig.y2 + sdy;
+        if (wl.x1 !== ds.orig.x1 || wl.y1 !== ds.orig.y1 || wl.x2 !== ds.orig.x2 || wl.y2 !== ds.orig.y2) ds.moved = true;
       }
     } else if (ds.kind === 'wall-p1' || ds.kind === 'wall-p2') {
       const wl = this.floor.walls.find(x => x.id === ds.id);
@@ -481,6 +501,7 @@ export class FloorEditorController {
         const p = this.applyOrtho(anchor, { x: this.snap(w.x), y: this.snap(w.y) }, e.shiftKey);
         if (ds.kind === 'wall-p1') { wl.x1 = p.x; wl.y1 = p.y; }
         else { wl.x2 = p.x; wl.y2 = p.y; }
+        if (wl.x1 !== ds.orig.x1 || wl.y1 !== ds.orig.y1 || wl.x2 !== ds.orig.x2 || wl.y2 !== ds.orig.y2) ds.moved = true;
       }
     } else if (ds.kind === 'move-room') {
       const rm = this.floor.rooms.find(r => r.id === ds.id);
@@ -488,13 +509,21 @@ export class FloorEditorController {
         const sdx = this.snap(dx);
         const sdy = this.snap(dy);
         rm.points = ds.orig.points.map(([px, py]) => [px + sdx, py + sdy]);
+        if (sdx !== 0 || sdy !== 0) ds.moved = true;
       }
     } else if (ds.kind.startsWith('room-pt-')) {
       const idx = parseInt(ds.kind.slice(8), 10);
       const rm = this.floor.rooms.find(r => r.id === ds.id);
       if (rm && rm.points[idx]) {
-        rm.points[idx] = [this.snap(w.x), this.snap(w.y)];
+        const nx = this.snap(w.x);
+        const ny = this.snap(w.y);
+        rm.points[idx] = [nx, ny];
+        if (nx !== ds.orig.points[idx]?.[0] || ny !== ds.orig.points[idx]?.[1]) ds.moved = true;
       }
+    }
+
+    if (!wasMoved && ds.moved) {
+      this.cb.onDirty?.();
     }
 
     this.draw();
@@ -509,6 +538,7 @@ export class FloorEditorController {
     }
 
     if (!this.dragState || !this.floor) return;
+    this.ensureFloorArrays();
     const ds = this.dragState;
     this.dragState = null;
 
@@ -538,7 +568,13 @@ export class FloorEditorController {
       return;
     }
 
-    if (ds.moved) {
+    let currentItem = null;
+    if (ds.kind === 'move-station') currentItem = this.floor.stations.find(s => s.id === ds.id);
+    else if (ds.kind === 'move-wall' || ds.kind === 'wall-p1' || ds.kind === 'wall-p2') currentItem = this.floor.walls.find(x => x.id === ds.id);
+    else if (ds.kind === 'move-room' || ds.kind.startsWith('room-pt-')) currentItem = this.floor.rooms.find(r => r.id === ds.id);
+
+    const changed = currentItem ? JSON.stringify(currentItem) !== JSON.stringify(ds.orig) : ds.moved;
+    if (changed) {
       this.cb.onMutate('Updated floor plan layout');
     } else {
       this.undoStack.pop();
@@ -576,6 +612,7 @@ export class FloorEditorController {
     }
 
     for (const st of [...(this.floor.stations || [])].reverse()) {
+      if (!this.isStationVisible(st)) continue;
       if (Math.hypot(wx - st.x, wy - st.y) < Math.max(0.9, 16 / this.scale)) {
         return { type: 'station', id: st.id, item: st };
       }
@@ -738,11 +775,13 @@ export class FloorEditorController {
       }
     }
 
-    // 7. Workstations & Shared Gear
+    // 7. Workstations & Shared Gear (Stale >30d devices stay in their site's virtual Stale Annex)
+    const labelMode = this.cb.getLabelMode ? this.cb.getLabelMode() : 'hostname';
     for (const st of this.floor.stations || []) {
+      const resolved = this.cb.resolveStation(st);
+      if (resolved?.status === 'Stale') continue;
       const p = this.worldToScreen(st.x, st.y);
       const isSel = this.selected?.type === 'station' && this.selected.id === st.id;
-      const resolved = this.cb.resolveStation(st);
       const wPx = Math.max(22, 1.45 * this.scale);
       const hPx = Math.max(14, 0.85 * this.scale);
 
@@ -778,17 +817,28 @@ export class FloorEditorController {
       }
       ctx.restore();
 
-      // Crisp label underneath
-      const topLabel = resolved.shortPinLabel || resolved.displayName || st.hostname || st.label;
+      // Crisp label underneath (Hostname or Username mode)
+      let topLabel = '';
+      let subLabel = '';
+      if (labelMode === 'username') {
+        topLabel = resolved.shortPinLabel || resolved.displayName || st.hostname || st.label || 'Desk';
+        subLabel = st.hostname || '';
+        ctx.font = '700 10.5px "Segoe UI", sans-serif';
+      } else {
+        topLabel = st.hostname || st.label || resolved.displayName || 'Desk';
+        subLabel = resolved.shortPinLabel || resolved.displayName || '';
+        ctx.font = '700 10.5px Consolas, "Segoe UI", monospace';
+      }
       ctx.fillStyle = '#0f172a';
-      ctx.font = '700 10.5px "Segoe UI", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
       ctx.fillText(topLabel, p.x, p.y + hPx / 2 + 3);
-      if (st.hostname && st.hostname !== topLabel) {
+      if (subLabel && subLabel.toLowerCase() !== topLabel.toLowerCase()) {
         ctx.fillStyle = '#64748b';
-        ctx.font = '500 9.5px Consolas, monospace';
-        ctx.fillText(st.hostname, p.x, p.y + hPx / 2 + 15);
+        ctx.font = labelMode === 'username'
+          ? '500 9.5px Consolas, monospace'
+          : '500 9.5px "Segoe UI", sans-serif';
+        ctx.fillText(subLabel, p.x, p.y + hPx / 2 + 15);
       }
     }
 

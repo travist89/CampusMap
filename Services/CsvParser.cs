@@ -195,6 +195,7 @@ public static class CsvParser
             var lastOnlineFmt = Pick(row, "Last Online_formatted", "Last Contact", "Last Seen", "Last Online", "Last Update_formatted");
 
             var statusRaw = Pick(row, "Status", "Online", "Offline", "Connection Status", "State");
+            bool hasSeenDt = DateTimeOffset.TryParse(lastOnlineIso, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var seenDt);
             string status = "Unknown";
             if (!string.IsNullOrWhiteSpace(statusRaw))
             {
@@ -205,8 +206,13 @@ public static class CsvParser
                     status = lower is "true" or "yes" or "1" ? "Offline" : "Online";
                 else if (row.Keys.Any(k => NormalizeKey(k) == "online"))
                     status = lower is "true" or "yes" or "1" ? "Online" : "Offline";
+
+                if (status == "Offline" && hasSeenDt && (referenceTime - seenDt).TotalDays > 30)
+                {
+                    status = "Stale";
+                }
             }
-            else if (DateTimeOffset.TryParse(lastOnlineIso, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var seenDt))
+            else if (hasSeenDt)
             {
                 var age = referenceTime - seenDt;
                 if (age.TotalMinutes <= 45) status = "Online";

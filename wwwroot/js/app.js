@@ -2,6 +2,17 @@ import { MapViewController } from './mapView.js';
 import { FloorEditorController } from './floorEditor.js';
 import { renderInspector } from './inspector.js';
 import { initImportModal, populateNinjaConfig } from './importModal.js';
+import { localToLngLat } from './geo.js';
+
+const LABEL_MODE_KEY = 'campusmap.labelMode';
+
+function loadInitialLabelMode() {
+  try {
+    return localStorage.getItem(LABEL_MODE_KEY) === 'username' ? 'username' : 'hostname';
+  } catch {
+    return 'hostname';
+  }
+}
 
 const state = {
   campus: null,
@@ -14,7 +25,13 @@ const state = {
   adByUpn: new Map(),
   adByDisplay: new Map(),
 
+  virtualAnnexes: [],
+  virtualAnnexById: new Map(),
+  virtualAnnexByParentId: new Map(),
+  annexMatchedUnplacedHosts: new Set(),
+
   mode: 'map', // 'map' | 'editor'
+  labelMode: loadInitialLabelMode(), // 'hostname' | 'username'
   focusedBuildingId: null,
   activeFloorId: null,
   selection: null, // { type: 'station'|'room'|'wall'|'building', buildingId, floorId?, id }
@@ -25,8 +42,15 @@ const state = {
 let mapCtrl;
 let editorCtrl;
 let importModalCtrl;
-let saveTimer = null;
 let liveEventSource = null;
+
+// Bulletproof serialized save state machine
+let saveTimer = null;
+let saveInFlight = false;
+let saveRevision = 0;
+let lastSavedRevision = 0;
+let lastSavedAt = null;
+let saveErrorMsg = '';
 
 document.addEventListener('DOMContentLoaded', () => {
   bootstrap();
@@ -35,14 +59,41 @@ document.addEventListener('DOMContentLoaded', () => {
 async function bootstrap() {
   initControllers();
   bindGlobalUi();
+  syncLabelToggleButtons();
+  updateSaveBadges('saved');
   await loadSnapshot(true);
   connectLiveEvents();
   setInterval(() => renderLivePill(), 15000);
 }
 
+function getStationMapLabel(st, resolved) {
+  if (state.labelMode === 'username') {
+    return resolved?.shortPinLabel || resolved?.displayName || st.hostname || st.label || 'Desk';
+  }
+  return st.hostname || st.label || resolved?.displayName || 'Desk';
+}
+
+function syncLabelToggleButtons() {
+  document.getElementById('btnLabelHost')?.classList.toggle('active', state.labelMode === 'hostname');
+  document.getElementById('btnLabelUser')?.classList.toggle('active', state.labelMode === 'username');
+}
+
+function setLabelMode(mode) {
+  const next = mode === 'username' ? 'username' : 'hostname';
+  state.labelMode = next;
+  try {
+    localStorage.setItem(LABEL_MODE_KEY, next);
+  } catch {
+    // Ignore storage quota/privacy mode failures.
+  }
+  syncLabelToggleButtons();
+  renderAll();
+}
+
 function initControllers() {
   mapCtrl = new MapViewController('map', {
     resolveStation,
+    getStationMapLabel,
     onSelectBuilding: (buildingId, fly) => focusBuilding(buildingId, null, fly),
     onSelectFloor: (floorId) => selectFloor(floorId),
     onClearFocus: () => clearBuildingFocus(),
@@ -55,6 +106,8 @@ function initControllers() {
 
   editorCtrl = new FloorEditorController(document.getElementById('editorCanvas'), {
     resolveStation,
+    getLabelMode: () => state.labelMode,
+    onDirty: () => markDirty(),
     onSelectionChange: (sel) => {
       if (!sel) {
         setSelection(null);
@@ -136,7 +189,7 @@ async function refreshLiveDataOnly() {
     state.ninjaDevices = snap.ninjaDevices || [];
     state.adUsers = snap.adUsers || [];
     state.ninjaConfig = snap.ninjaConfig;
-    if (!saveTimer && snap.campus) {
+    if (!saveInFlight && !saveTimer && lastSavedRevision === saveRevision && snap.campus) {
       state.campus = snap.campus;
     }
     rebuildIndexes();
@@ -201,6 +254,218 @@ function rebuildIndexes() {
     if (u.samAccountName) state.adBySam.set(u.samAccountName.toLowerCase(), u);
     if (u.userPrincipalName) state.adByUpn.set(u.userPrincipalName.toLowerCase(), u);
     if (u.displayName) state.adByDisplay.set(u.displayName.toLowerCase(), u);
+  }
+
+  rebuildVirtualStaleAnnexes();
+}
+
+function rebuildVirtualStaleAnnexes() {
+  state.virtualAnnexes = [];
+  state.virtualAnnexById = new Map();
+  state.virtualAnnexByParentId = new Map();
+  state.annexMatchedUnplacedHosts = new Set();
+
+  const realBuildings = state.campus?.buildings || [];
+  if (!realBuildings.length) return;
+
+  const placedHosts = getAssignedHostnameSet();
+
+  // Map Ninja Location / Code -> real building (matches DataStore.cs logic)
+  const bldgByLoc = new Map();
+  for (const b of realBuildings) {
+    if (b.ninjaLocation && b.ninjaLocation.trim()) {
+      bldgByLoc.set(b.ninjaLocation.trim().toLowerCase(), b);
+    }
+    if (b.code && b.code.trim()) {
+      const ck = b.code.trim().toLowerCase();
+      if (!bldgByLoc.has(ck)) bldgByLoc.set(ck, b);
+    }
+  }
+
+  // Group unplaced stale Agent devices by matched building
+  const unplacedStaleByBldgId = new Map();
+  for (const d of state.ninjaDevices || []) {
+    if (!d?.hostname) continue;
+    if (d.status !== 'Stale') continue;
+    if ((d.agentType || 'Agent').toLowerCase() !== 'agent') continue;
+    const hKey = normalizeHost(d.hostname);
+    if (!hKey || placedHosts.has(hKey) || state.annexMatchedUnplacedHosts.has(hKey)) continue;
+    const locKey = String(d.locationTag || '').trim().toLowerCase();
+    if (!locKey) continue;
+    const targetB = bldgByLoc.get(locKey);
+    if (!targetB) continue;
+    if (!unplacedStaleByBldgId.has(targetB.id)) unplacedStaleByBldgId.set(targetB.id, []);
+    unplacedStaleByBldgId.get(targetB.id).push(d);
+    state.annexMatchedUnplacedHosts.add(hKey);
+  }
+
+  for (const b of realBuildings) {
+    const items = [];
+
+    // 1. Placed stations whose NinjaOne status is Stale
+    for (const f of b.floors || []) {
+      for (const st of f.stations || []) {
+        const res = resolveStation(st);
+        if (res.status === 'Stale') {
+          items.push({
+            refKind: 'placed',
+            realBuildingId: b.id,
+            realFloorId: f.id,
+            station: st,
+            sortKey: String(st.hostname || st.label || '').toLowerCase()
+          });
+        }
+      }
+    }
+
+    // 2. Unplaced stale Agent devices matched by NinjaOne locationTag
+    const unplacedList = unplacedStaleByBldgId.get(b.id) || [];
+    for (const dev of unplacedList) {
+      items.push({
+        refKind: 'unplaced',
+        parentBuildingId: b.id,
+        device: dev,
+        sortKey: String(dev.hostname || '').toLowerCase()
+      });
+    }
+
+    if (!items.length) continue;
+
+    items.sort((a, z) => a.sortKey.localeCompare(z.sortKey));
+
+    const n = items.length;
+    const cols = Math.max(2, Math.ceil(Math.sqrt(n * 1.4)));
+    const rows = Math.max(1, Math.ceil(n / cols));
+    const annexW = Math.max(10, Math.min(28, cols * 3.4 + 3));
+    const annexD = Math.max(8, Math.min(24, rows * 2.5 + 3));
+
+    const [lng, lat] = localToLngLat(
+      b.origin,
+      b.bearingDeg || 0,
+      (b.widthMeters || 30) / 2 + 4 + annexW / 2,
+      0
+    );
+
+    const usableW = Math.max(6, annexW - 3.0);
+    const usableD = Math.max(4, annexD - 3.0);
+    const stepX = cols > 1 ? usableW / (cols - 1) : 0;
+    const stepY = rows > 1 ? usableD / (rows - 1) : 0;
+    const startX = -usableW / 2;
+    const startY = usableD / 2;
+
+    const annexId = 'stale-annex-' + b.id;
+    const floorId = annexId + '-f1';
+
+    const virtualStations = items.map((item, idx) => {
+      const c = idx % cols;
+      const r = Math.floor(idx / cols);
+      const x = Math.round((cols > 1 ? startX + c * stepX : 0) * 2) / 2;
+      const y = Math.round((rows > 1 ? startY - r * stepY : 0) * 2) / 2;
+
+      if (item.refKind === 'placed') {
+        const st = item.station;
+        return {
+          id: st.id,
+          label: st.label,
+          kind: st.kind,
+          hostname: st.hostname,
+          assetTag: st.assetTag,
+          portJack: st.portJack,
+          manualUserName: st.manualUserName,
+          manualTitle: st.manualTitle,
+          manualDepartment: st.manualDepartment,
+          manualExtension: st.manualExtension,
+          preferManualUser: st.preferManualUser,
+          accessories: st.accessories || [],
+          notes: st.notes || '',
+          x,
+          y,
+          rotationDeg: 0,
+          _staleRef: {
+            kind: 'placed',
+            realBuildingId: b.id,
+            realFloorId: item.realFloorId,
+            stationId: st.id
+          }
+        };
+      }
+
+      const d = item.device;
+      return {
+        id: 'stale-unplaced-' + normalizeHost(d.hostname),
+        label: d.displayName || d.hostname,
+        kind: (d.deviceType || '').toLowerCase().includes('laptop') ? 'laptop' : 'workstation',
+        hostname: d.hostname,
+        assetTag: '',
+        portJack: '',
+        manualUserName: '',
+        manualTitle: '',
+        manualDepartment: '',
+        manualExtension: '',
+        preferManualUser: false,
+        accessories: [],
+        notes: '',
+        x,
+        y,
+        rotationDeg: 0,
+        _staleRef: {
+          kind: 'unplaced',
+          parentBuildingId: b.id,
+          hostname: d.hostname
+        }
+      };
+    });
+
+    const hw = annexW / 2;
+    const hd = annexD / 2;
+    const annex = {
+      id: annexId,
+      isVirtualStaleAnnex: true,
+      parentBuildingId: b.id,
+      parentBuildingName: b.name,
+      name: `${b.name} — Stale (>30d)`,
+      code: `${b.code || 'SITE'} >30D`,
+      ninjaLocation: '',
+      address: `${n} workstation${n === 1 ? '' : 's'} offline >30 days (returns automatically when online)`,
+      department: 'Virtual Stale Annex',
+      color: '#d97706',
+      origin: { lng, lat },
+      widthMeters: annexW,
+      depthMeters: annexD,
+      bearingDeg: b.bearingDeg || 0,
+      floorHeightMeters: 2.6,
+      floors: [
+        {
+          id: floorId,
+          level: 1,
+          name: 'Stale (>30d) Offline',
+          shortLabel: '>30d',
+          rooms: [],
+          walls: [
+            { id: floorId + '-n', x1: -hw, y1: hd, x2: hw, y2: hd, thickness: 0.2, height: 1.5, kind: 'half' },
+            { id: floorId + '-s', x1: -hw, y1: -hd, x2: hw, y2: -hd, thickness: 0.2, height: 1.5, kind: 'half' },
+            { id: floorId + '-w', x1: -hw, y1: -hd, x2: -hw, y2: hd, thickness: 0.2, height: 1.5, kind: 'half' },
+            { id: floorId + '-e', x1: hw, y1: -hd, x2: hw, y2: hd, thickness: 0.2, height: 1.5, kind: 'half' }
+          ],
+          stations: virtualStations
+        }
+      ]
+    };
+
+    state.virtualAnnexes.push(annex);
+    state.virtualAnnexById.set(annex.id, annex);
+    state.virtualAnnexByParentId.set(b.id, annex);
+  }
+
+  // If the user was viewing a virtual annex that cleared out (all machines back online), return to its parent building.
+  if (state.focusedBuildingId && state.focusedBuildingId.startsWith('stale-annex-') && !state.virtualAnnexById.has(state.focusedBuildingId)) {
+    const parentId = state.focusedBuildingId.slice('stale-annex-'.length);
+    const parentB = getRealBuilding(parentId);
+    state.focusedBuildingId = parentB ? parentB.id : null;
+    state.activeFloorId = parentB?.floors?.[0]?.id || null;
+    if (state.selection?.buildingId?.startsWith('stale-annex-')) {
+      state.selection = null;
+    }
   }
 }
 
@@ -302,8 +567,16 @@ export function resolveStation(st) {
   };
 }
 
-function getBuilding(id) {
+function getRealBuilding(id) {
   return (state.campus?.buildings || []).find(b => b.id === id) || null;
+}
+
+function getBuilding(id) {
+  return getRealBuilding(id) || state.virtualAnnexById.get(id) || null;
+}
+
+function getAllRenderBuildings() {
+  return [...(state.campus?.buildings || []), ...state.virtualAnnexes];
 }
 
 function getFloor(building, floorId) {
@@ -312,6 +585,7 @@ function getFloor(building, floorId) {
 }
 
 function focusBuilding(buildingId, floorId = null, fly = true) {
+  flushSave();
   const b = getBuilding(buildingId);
   if (!b) return;
   const changed = state.focusedBuildingId !== b.id;
@@ -330,6 +604,7 @@ function focusBuilding(buildingId, floorId = null, fly = true) {
 }
 
 function selectFloor(floorId) {
+  flushSave();
   state.activeFloorId = floorId;
   if (state.selection && state.selection.floorId && state.selection.floorId !== floorId) {
     state.selection = null;
@@ -338,6 +613,7 @@ function selectFloor(floorId) {
 }
 
 function clearBuildingFocus() {
+  flushSave();
   stopAlignBuilding();
   state.focusedBuildingId = null;
   state.selection = null;
@@ -351,7 +627,7 @@ function setSelection(sel) {
   state.selection = sel;
   renderInspectorDrawer();
   if (state.mode === 'map') {
-    mapCtrl.render(state.campus, state.focusedBuildingId, state.activeFloorId, sel?.id || null);
+    mapCtrl.render(getAllRenderBuildings(), state.focusedBuildingId, state.activeFloorId, sel?.id || null);
     if (hadInspector !== !!sel) requestAnimationFrame(() => mapCtrl.resize());
   } else {
     editorCtrl.setSelected(sel ? { type: sel.type, id: sel.id } : null);
@@ -360,9 +636,9 @@ function setSelection(sel) {
 }
 
 function moveStation(fromBId, fromFId, stationId, toBId, toFId) {
-  const fromB = getBuilding(fromBId);
+  const fromB = getRealBuilding(fromBId);
   const fromF = getFloor(fromB, fromFId);
-  const toB = getBuilding(toBId);
+  const toB = getRealBuilding(toBId);
   const toF = getFloor(toB, toFId);
   if (!fromF || !toF) return;
 
@@ -389,8 +665,47 @@ function moveStation(fromBId, fromFId, stationId, toBId, toFId) {
   toast(`Moved ${st.hostname || st.label} to ${toB.name} (${toF.shortLabel})`);
 }
 
+function placeUnplacedStaleDevice(parentBuildingId, hostname) {
+  const b = getRealBuilding(parentBuildingId);
+  const f = b?.floors?.[0];
+  if (!b || !f || !hostname) return;
+
+  const dev = state.ninjaByHost.get(normalizeHost(hostname));
+  const st = {
+    id: 'st-' + Math.random().toString(36).slice(2, 9),
+    label: dev?.displayName || hostname,
+    kind: (dev?.deviceType || '').toLowerCase().includes('laptop') ? 'laptop' : 'workstation',
+    x: 0,
+    y: 0,
+    rotationDeg: 0,
+    hostname,
+    assetTag: '',
+    portJack: '',
+    manualUserName: '',
+    manualTitle: '',
+    manualDepartment: '',
+    manualExtension: '',
+    preferManualUser: false,
+    accessories: [],
+    notes: ''
+  };
+
+  f.stations = f.stations || [];
+  f.stations.push(st);
+  scheduleSave();
+  renderAll();
+
+  const annex = state.virtualAnnexByParentId.get(b.id);
+  if (annex && annex.floors?.[0]) {
+    focusBuilding(annex.id, annex.floors[0].id, false);
+    setSelection({ type: 'station', buildingId: annex.id, floorId: annex.floors[0].id, id: st.id });
+  }
+  toast(`Saved ${hostname} to ${b.name} (${f.shortLabel}); it will appear on the floor plan once back online.`);
+}
+
 function setMode(mode) {
   if (state.mode === mode) return;
+  flushSave();
   stopAlignBuilding();
   state.mode = mode;
 
@@ -400,10 +715,15 @@ function setMode(mode) {
   document.getElementById('editorStage').classList.toggle('active', mode === 'editor');
 
   if (mode === 'editor') {
-    if (!state.focusedBuildingId && state.campus?.buildings?.length) {
-      state.focusedBuildingId = state.campus.buildings[0].id;
+    const current = getBuilding(state.focusedBuildingId);
+    if (!current || current.isVirtualStaleAnnex) {
+      const parentId = current?.parentBuildingId;
+      const targetReal = (parentId && getRealBuilding(parentId)) || state.campus?.buildings?.[0] || null;
+      state.focusedBuildingId = targetReal?.id || null;
+      state.activeFloorId = targetReal?.floors?.[0]?.id || null;
+      if (state.selection?.buildingId?.startsWith('stale-annex-')) state.selection = null;
     }
-    const b = getBuilding(state.focusedBuildingId);
+    const b = getRealBuilding(state.focusedBuildingId);
     if (b && !getFloor(b, state.activeFloorId)) {
       state.activeFloorId = b.floors?.[0]?.id || null;
     }
@@ -433,33 +753,114 @@ function selectEditorTool(tool) {
   });
 }
 
-function scheduleSave() {
-  const badge = document.getElementById('saveBadge');
-  badge.textContent = 'Saving...';
-  badge.className = 'save-badge saving';
+function updateSaveBadges(status, detail = '') {
+  const badges = [
+    document.getElementById('saveBadge'),
+    document.getElementById('editorSaveBadge')
+  ].filter(Boolean);
 
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      const resp = await fetch('/api/campus', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(state.campus)
-      });
-      if (!resp.ok) throw new Error('Save failed');
-      badge.textContent = 'Saved';
-      badge.className = 'save-badge saved';
-    } catch {
-      badge.textContent = 'Save Error';
-      badge.className = 'save-badge error';
+  for (const badge of badges) {
+    badge.classList.remove('saved', 'unsaved', 'saving', 'error');
+    if (status === 'saving') {
+      badge.classList.add('saving');
+      badge.textContent = 'Saving...';
+      badge.title = 'Persisting layout changes to data/campus.json...';
+    } else if (status === 'unsaved') {
+      badge.classList.add('unsaved');
+      badge.textContent = '● Unsaved';
+      badge.title = 'Unsaved edits pending — click or press Ctrl+S to save immediately';
+    } else if (status === 'error') {
+      badge.classList.add('error');
+      badge.textContent = 'Save Failed · Retry';
+      badge.title = detail ? `Save failed: ${detail}. Click to retry.` : 'Save failed — click to retry.';
+    } else {
+      badge.classList.add('saved');
+      badge.textContent = 'Saved ✓';
+      badge.title = lastSavedAt
+        ? `All changes saved to data/campus.json at ${lastSavedAt.toLocaleTimeString()}`
+        : 'All changes saved to data/campus.json';
     }
-  }, 400);
+  }
+}
+
+function markDirty() {
+  if (!saveInFlight && !saveErrorMsg) {
+    updateSaveBadges('unsaved');
+  }
+}
+
+function scheduleSave(immediate = false) {
+  saveRevision++;
+  if (!saveInFlight) {
+    updateSaveBadges('unsaved');
+  }
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (immediate) {
+    flushSave();
+    return;
+  }
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushSave();
+  }, 350);
+}
+
+async function flushSave(opts = {}) {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (saveInFlight) return;
+  if (lastSavedRevision >= saveRevision) {
+    if (opts.notify) toast('All changes are already saved ✓');
+    if (!saveErrorMsg) updateSaveBadges('saved');
+    return;
+  }
+  if (!state.campus) return;
+
+  const targetRev = saveRevision;
+  saveInFlight = true;
+  saveErrorMsg = '';
+  updateSaveBadges('saving');
+
+  try {
+    const resp = await fetch('/api/campus', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state.campus)
+    });
+    if (!resp.ok) {
+      const errData = await readJsonSafe(resp);
+      throw new Error(errData.error || `HTTP ${resp.status}`);
+    }
+    lastSavedRevision = Math.max(lastSavedRevision, targetRev);
+    lastSavedAt = new Date();
+    saveErrorMsg = '';
+    saveInFlight = false;
+
+    if (lastSavedRevision < saveRevision) {
+      // More edits arrived while this save was in flight; persist immediately.
+      flushSave(opts);
+    } else {
+      updateSaveBadges('saved');
+      if (opts.notify) toast('Saved ✓');
+    }
+  } catch (err) {
+    saveInFlight = false;
+    saveErrorMsg = err?.message || 'Network error';
+    updateSaveBadges('error', saveErrorMsg);
+    toast(`Save failed: ${saveErrorMsg}`);
+  }
 }
 
 /* ==================== RENDERING ==================== */
 
 function renderAll(opts = {}) {
   if (!state.campus) return;
+  rebuildVirtualStaleAnnexes();
   renderHeaderStats();
   renderLivePill();
   renderSidebarBuildings();
@@ -471,14 +872,14 @@ function renderAll(opts = {}) {
   }
 
   mapCtrl.render(
-    state.campus,
+    getAllRenderBuildings(),
     state.focusedBuildingId,
     state.activeFloorId,
     state.selection?.id || null
   );
 
   if (state.mode === 'editor') {
-    const b = getBuilding(state.focusedBuildingId);
+    const b = getRealBuilding(state.focusedBuildingId);
     const f = getFloor(b, state.activeFloorId);
     editorCtrl.setContext(b, f, state.selection ? { type: state.selection.type, id: state.selection.id } : null);
   }
@@ -486,20 +887,25 @@ function renderAll(opts = {}) {
 
 function renderHeaderStats() {
   const buildings = state.campus.buildings || [];
-  let stations = 0, online = 0, totalAlerts = 0;
+  let activeStations = 0, online = 0, totalAlerts = 0, staleInAnnex = 0;
   for (const b of buildings) {
     for (const f of b.floors || []) {
       for (const st of f.stations || []) {
-        stations++;
         const r = resolveStation(st);
+        if (r.status === 'Stale') continue;
+        activeStations++;
         if (r.status === 'Online') online++;
         totalAlerts += r.alertCount || 0;
       }
     }
   }
+  for (const a of state.virtualAnnexes) {
+    staleInAnnex += (a.floors?.[0]?.stations || []).length;
+  }
+  const stalePart = staleInAnnex > 0 ? ` · ${staleInAnnex} Stale` : '';
   const alertPart = totalAlerts > 0 ? ` · ${totalAlerts} Alert${totalAlerts === 1 ? '' : 's'}` : '';
   document.getElementById('headerStats').textContent =
-    `${buildings.length} Buildings · ${stations} Placed (${online} Online${alertPart}) · ${state.ninjaDevices.length} Ninja · ${state.adUsers.length} AD`;
+    `${buildings.length} Buildings · ${activeStations} Active (${online} Online${stalePart}${alertPart}) · ${state.ninjaDevices.length} Ninja · ${state.adUsers.length} AD`;
 }
 
 function renderLivePill() {
@@ -564,11 +970,14 @@ function renderSidebarBuildings() {
 
   for (const b of state.campus.buildings || []) {
     const isFocused = b.id === state.focusedBuildingId;
+    const annex = state.virtualAnnexByParentId.get(b.id) || null;
+    const isAnnexFocused = !!annex && annex.id === state.focusedBuildingId;
     let deskCount = 0, onlineCount = 0, alertCount = 0;
     for (const f of b.floors || []) {
       for (const st of f.stations || []) {
-        deskCount++;
         const r = resolveStation(st);
+        if (r.status === 'Stale') continue;
+        deskCount++;
         if (r.status === 'Online') onlineCount++;
         alertCount += r.alertCount || 0;
       }
@@ -577,6 +986,13 @@ function renderSidebarBuildings() {
 
     const alertBadge = alertCount > 0
       ? ` · <span class="pill pill-alert" style="font-size:10px;padding:1px 6px;">${alertCount} alert${alertCount === 1 ? '' : 's'}</span>`
+      : '';
+    const staleCount = annex ? (annex.floors?.[0]?.stations || []).length : 0;
+    const staleRowHtml = annex
+      ? `<button class="bldg-stale-row ${isAnnexFocused ? 'active' : ''}" data-stale-annex="${esc(annex.id)}" type="button" title="View workstations offline >30 days in virtual annex">
+           <span>Stale (&gt;30d) Annex</span>
+           <span>${staleCount} →</span>
+         </button>`
       : '';
 
     const card = document.createElement('div');
@@ -588,12 +1004,13 @@ function renderSidebarBuildings() {
       </div>
       <div class="bldg-addr">${esc(b.address || b.department || '')}</div>
       <div class="bldg-meta">
-        <span class="bldg-counts">${deskCount} workstations${deskCount ? ` · ${onlineCount} online` : ''}${alertBadge}</span>
+        <span class="bldg-counts">${deskCount} active${deskCount ? ` · ${onlineCount} online` : ''}${alertBadge}</span>
         <div class="mini-floor-row">
           ${sortedFloors.map(f => `<button class="mini-floor-btn ${isFocused && state.activeFloorId === f.id ? 'active' : ''}" data-fl="${esc(f.id)}" type="button">${esc(f.shortLabel)}</button>`).join('')}
           <button class="mini-floor-btn" data-gear="1" type="button" title="Building settings">⚙</button>
         </div>
       </div>
+      ${staleRowHtml}
     `;
 
     card.addEventListener('click', (e) => {
@@ -612,6 +1029,13 @@ function renderSidebarBuildings() {
       e.stopPropagation();
       focusBuilding(b.id, null, true);
       setSelection({ type: 'building', buildingId: b.id, id: b.id });
+    });
+
+    card.querySelector('[data-stale-annex]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.mode !== 'map') setMode('map');
+      const flId = annex?.floors?.[0]?.id || null;
+      focusBuilding(annex.id, flId, true);
     });
 
     list.appendChild(card);
@@ -647,7 +1071,10 @@ function renderSidebarUnassigned() {
   const typeFilter = document.getElementById('unassignedTypeFilter')?.value || '';
 
   const used = getAssignedHostnameSet();
-  const unassigned = state.ninjaDevices.filter(d => !used.has(normalizeHost(d.hostname)));
+  const unassigned = state.ninjaDevices.filter(d => {
+    const key = normalizeHost(d.hostname);
+    return !used.has(key) && !state.annexMatchedUnplacedHosts.has(key);
+  });
 
   document.getElementById('unassignedCountBadge').textContent = String(unassigned.length);
 
@@ -717,8 +1144,17 @@ function renderFloorHud() {
     return;
   }
   hud.classList.remove('hidden');
+  const isAnnex = !!b.isVirtualStaleAnnex;
+  hud.classList.toggle('stale-annex-hud', isAnnex);
   document.getElementById('floorHudTitle').textContent = b.name;
   document.getElementById('floorHudAddr').textContent = b.address || b.department || '';
+
+  const stackBtn = document.getElementById('btnToggleStack');
+  const alignBtn = document.getElementById('btnAlignBuilding');
+  const editBtn = document.getElementById('btnEditThisFloor');
+  if (stackBtn) stackBtn.classList.toggle('hidden', isAnnex);
+  if (alignBtn) alignBtn.classList.toggle('hidden', isAnnex);
+  if (editBtn) editBtn.classList.toggle('hidden', isAnnex);
 
   const wrap = document.getElementById('floorButtons');
   wrap.innerHTML = '';
@@ -727,7 +1163,9 @@ function renderFloorHud() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'floor-pill' + (f.id === state.activeFloorId ? ' active' : '');
-    const stCount = (f.stations || []).length;
+    const stCount = isAnnex
+      ? (f.stations || []).length
+      : (f.stations || []).filter(st => resolveStation(st)?.status !== 'Stale').length;
     btn.textContent = `${f.shortLabel} (${stCount})`;
     btn.addEventListener('click', () => selectFloor(f.id));
     wrap.appendChild(btn);
@@ -743,11 +1181,14 @@ function renderEditorControls() {
     .map(b => `<option value="${esc(b.id)}" ${b.id === state.focusedBuildingId ? 'selected' : ''}>${esc(b.name)}</option>`)
     .join('');
 
-  const b = getBuilding(state.focusedBuildingId) || state.campus.buildings?.[0];
+  const b = getRealBuilding(state.focusedBuildingId) || state.campus.buildings?.[0];
   if (b) {
     const sorted = [...(b.floors || [])].sort((a, z) => a.level - z.level);
     fSel.innerHTML = sorted
-      .map(f => `<option value="${esc(f.id)}" ${f.id === state.activeFloorId ? 'selected' : ''}>${esc(f.shortLabel)} — ${esc(f.name)} (${(f.stations || []).length})</option>`)
+      .map(f => {
+        const activeCount = (f.stations || []).filter(st => resolveStation(st)?.status !== 'Stale').length;
+        return `<option value="${esc(f.id)}" ${f.id === state.activeFloorId ? 'selected' : ''}>${esc(f.shortLabel)} — ${esc(f.name)} (${activeCount})</option>`;
+      })
       .join('');
     syncTracingBar(getFloor(b, state.activeFloorId));
   }
@@ -777,8 +1218,11 @@ function renderInspectorDrawer() {
 
   drawer.classList.remove('hidden');
   renderInspector(body, titleEl, state, { selection: state.selection }, {
+    getBuilding,
     resolveStation,
     moveStation,
+    placeUnplacedStaleDevice,
+    onDirty: () => markDirty(),
     onMutate: () => {
       scheduleSave();
       renderAll();
@@ -786,6 +1230,18 @@ function renderInspectorDrawer() {
     clearSelection: () => setSelection(null),
     openEditorFor,
     addFloor: (bId) => addFloorToBuilding(bId),
+    deleteFloor: (bId, fId) => {
+      const b = getRealBuilding(bId);
+      if (!b || (b.floors || []).length <= 1) return;
+      b.floors = b.floors.filter(f => f.id !== fId);
+      if (state.activeFloorId === fId) {
+        state.activeFloorId = b.floors[0]?.id || null;
+      }
+      if (state.selection?.floorId === fId) state.selection = null;
+      scheduleSave();
+      renderAll();
+      toast('Deleted floor');
+    },
     startAlignBuilding: (bId) => {
       if (state.mode !== 'map') setMode('map');
       startAlignBuilding(bId);
@@ -916,7 +1372,8 @@ function startAlignBuilding(buildingId) {
 
   mapCtrl.startAligningBuilding(b, (lng, lat) => {
     b.origin = { lng, lat };
-    mapCtrl.render(state.campus, state.focusedBuildingId, state.activeFloorId, state.selection?.id || null);
+    rebuildVirtualStaleAnnexes();
+    mapCtrl.render(getAllRenderBuildings(), state.focusedBuildingId, state.activeFloorId, state.selection?.id || null);
     scheduleSave();
   });
 }
@@ -953,6 +1410,7 @@ function runGlobalSearch(query) {
     for (const f of b.floors || []) {
       for (const st of f.stations || []) {
         const res = resolveStation(st);
+        if (res.status === 'Stale') continue;
         const nj = res.ninjaDevice;
         const accStr = (st.accessories || []).map(a => `${a.type} ${a.label} ${a.model}`).join(' ');
         const hay = `${st.label} ${st.hostname} ${st.assetTag} ${res.displayName} ${res.title} ${res.department} ${nj?.displayName || ''} ${nj?.lastLoggedInUser || ''} ${nj?.ipAddress || ''} ${nj?.serialNumber || ''} ${nj?.model || ''} ${accStr}`.toLowerCase();
@@ -975,10 +1433,38 @@ function runGlobalSearch(query) {
     }
   }
 
-  // Also search unassigned Ninja devices
+  // Also search virtual Stale (>30d) Annex workstations
+  for (const annex of state.virtualAnnexes) {
+    const f = annex.floors?.[0];
+    if (!f) continue;
+    for (const st of f.stations || []) {
+      const res = resolveStation(st);
+      const nj = res.ninjaDevice;
+      const hay = `${st.label} ${st.hostname} ${res.displayName} ${res.title} ${res.department} ${nj?.displayName || ''} ${nj?.lastLoggedInUser || ''} ${nj?.ipAddress || ''} ${nj?.serialNumber || ''} ${nj?.model || ''} stale`.toLowerCase();
+      if (hay.includes(q)) {
+        hits.push({
+          title: res.displayName && res.displayName !== st.hostname
+            ? `${res.displayName} (${st.hostname || st.label})`
+            : (st.hostname || st.label),
+          sub: `${annex.parentBuildingName} · Stale (>30d) Annex${nj?.lastContact ? ' · Last: ' + nj.lastContact : ''}`,
+          tag: 'Stale (>30d)',
+          tagClass: 'unassigned',
+          action: () => {
+            if (state.mode !== 'map') setMode('map');
+            focusBuilding(annex.id, f.id, false);
+            mapCtrl.flyToLocalPoint(annex, st.x, st.y);
+            setSelection({ type: 'station', buildingId: annex.id, floorId: f.id, id: st.id });
+          }
+        });
+      }
+    }
+  }
+
+  // Also search unassigned Ninja devices (excluding those shown in a Stale Annex)
   const used = getAssignedHostnameSet();
   for (const d of state.ninjaDevices) {
-    if (used.has(normalizeHost(d.hostname))) continue;
+    const hKey = normalizeHost(d.hostname);
+    if (used.has(hKey) || state.annexMatchedUnplacedHosts.has(hKey)) continue;
     const ad = state.adBySam.get(extractSam(d.lastLoggedInUser));
     const hay = `${d.hostname} ${d.displayName} ${d.lastLoggedInUser} ${ad?.displayName || ''} ${d.model} ${d.ipAddress} ${d.serialNumber} ${d.locationTag}`.toLowerCase();
     if (hay.includes(q)) {
@@ -1028,6 +1514,42 @@ function bindGlobalUi() {
   document.getElementById('btnModeMap').addEventListener('click', () => setMode('map'));
   document.getElementById('btnModeEditor').addEventListener('click', () => setMode('editor'));
   document.getElementById('btnEditorDone').addEventListener('click', () => setMode('map'));
+
+  document.getElementById('btnLabelHost')?.addEventListener('click', () => setLabelMode('hostname'));
+  document.getElementById('btnLabelUser')?.addEventListener('click', () => setLabelMode('username'));
+
+  document.getElementById('saveBadge')?.addEventListener('click', () => flushSave({ notify: true }));
+  document.getElementById('editorSaveBadge')?.addEventListener('click', () => flushSave({ notify: true }));
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      flushSave({ notify: true });
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && lastSavedRevision < saveRevision) {
+      flushSave();
+    }
+  });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (lastSavedRevision < saveRevision || saveInFlight) {
+      try {
+        fetch('/api/campus', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state.campus),
+          keepalive: true
+        });
+      } catch {
+        // Ignore keepalive errors during unload.
+      }
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
 
   document.getElementById('liveSyncPill')?.addEventListener('click', () => {
     importModalCtrl?.openTab('mtab-ninja-api');

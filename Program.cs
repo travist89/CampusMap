@@ -35,20 +35,30 @@ app.MapGet("/api/health", () => Results.Ok(new { status = "ok", app = "Campus Wo
 
 app.MapGet("/api/snapshot", async (DataStore ds) => Results.Ok(await ds.GetSnapshotAsync()));
 
-app.MapPut("/api/campus", async (CampusData campus, DataStore ds) =>
+app.MapPut("/api/campus", async (CampusData? campus, DataStore ds) =>
 {
-    var saved = await ds.SaveCampusAsync(campus);
-    return Results.Ok(saved);
+    if (campus == null || campus.Buildings == null)
+        return Results.BadRequest(new { error = "Invalid campus payload." });
+    try
+    {
+        var saved = await ds.SaveCampusAsync(campus);
+        return Results.Ok(saved);
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { error = $"Failed to persist campus.json: {ex.Message}" }, statusCode: 500);
+    }
 });
 
 // Real-time Server-Sent Events (SSE) stream for live NinjaOne updates
-app.MapGet("/api/events", async (HttpContext ctx, EventHub hub) =>
+app.MapGet("/api/events", async (HttpContext ctx, EventHub hub, IHostApplicationLifetime lifetime) =>
 {
     ctx.Response.Headers.ContentType = "text/event-stream";
     ctx.Response.Headers.CacheControl = "no-cache";
     ctx.Response.Headers["X-Accel-Buffering"] = "no";
 
-    var ct = ctx.RequestAborted;
+    using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, lifetime.ApplicationStopping);
+    var ct = stopCts.Token;
     var (id, reader) = hub.Subscribe();
     try
     {
