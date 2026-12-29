@@ -1,17 +1,40 @@
 // Import & Sync Modal Controller:
 // - NinjaOne CSV drag-and-drop import (with Location auto-placement!)
 // - Active Directory JSON / CSV import (works with Export-ADUsers.ps1)
-// - Live NinjaOne REST API v2 config & sync
+// - Live NinjaOne REST API v2 config, test connection, polling & sync
 // - Full JSON backup / restore & layout clear utilities
+
+const KNOWN_REGIONS = new Set([
+  'https://app.ninjarmm.com',
+  'https://us2.ninjarmm.com',
+  'https://ca.ninjarmm.com',
+  'https://eu.ninjarmm.com',
+  'https://oc.ninjarmm.com',
+  'https://jp.ninjarmm.com',
+  'https://fed.ninjarmm.com'
+]);
 
 export function initImportModal(callbacks) {
   const modal = document.getElementById('importModal');
   const openBtn = document.getElementById('btnOpenImport');
   const closeBtn = document.getElementById('btnCloseImportModal');
 
+  const activateTab = (tabId) => {
+    modal.querySelectorAll('.modal-tab').forEach(t => {
+      t.classList.toggle('active', 'mtab-' + t.dataset.mtab === tabId);
+    });
+    modal.querySelectorAll('.modal-pane').forEach(p => {
+      p.classList.toggle('active', p.id === tabId);
+    });
+  };
+
   const open = () => {
     modal.classList.remove('hidden');
     callbacks.onOpen?.();
+  };
+  const openTab = (tabId) => {
+    activateTab(tabId);
+    open();
   };
   const close = () => modal.classList.add('hidden');
 
@@ -22,12 +45,31 @@ export function initImportModal(callbacks) {
   });
 
   modal.querySelectorAll('.modal-tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      modal.querySelectorAll('.modal-tab').forEach(t => t.classList.remove('active'));
-      modal.querySelectorAll('.modal-pane').forEach(p => p.classList.remove('active'));
-      tab.classList.add('active');
-      document.getElementById('mtab-' + tab.dataset.mtab)?.classList.add('active');
-    });
+    tab.addEventListener('click', () => activateTab('mtab-' + tab.dataset.mtab));
+  });
+
+  // Bidirectional Region Preset <-> Instance URL sync
+  const regionSel = document.getElementById('ninjaApiRegion');
+  const baseUrlInput = document.getElementById('ninjaApiBaseUrl');
+  regionSel?.addEventListener('change', () => {
+    if (regionSel.value !== 'custom' && baseUrlInput) {
+      baseUrlInput.value = regionSel.value;
+    }
+  });
+  baseUrlInput?.addEventListener('input', () => {
+    if (!regionSel) return;
+    const norm = baseUrlInput.value.trim().replace(/\/+$/, '');
+    regionSel.value = KNOWN_REGIONS.has(norm) ? norm : 'custom';
+  });
+
+  const collectNinjaFormPayload = () => ({
+    baseUrl: document.getElementById('ninjaApiBaseUrl').value.trim(),
+    scope: document.getElementById('ninjaApiScope').value.trim() || 'monitoring',
+    clientId: document.getElementById('ninjaApiClientId').value.trim(),
+    clientSecret: document.getElementById('ninjaApiClientSecret').value.trim() || null,
+    pollIntervalMinutes: Number(document.getElementById('ninjaPollInterval')?.value || 0),
+    syncAlerts: document.getElementById('ninjaSyncAlerts')?.checked !== false,
+    autoPlaceOnPoll: document.getElementById('ninjaAutoPlaceOnPoll')?.checked !== false
   });
 
   // 1. NinjaOne CSV Import
@@ -89,26 +131,55 @@ export function initImportModal(callbacks) {
     }
   );
 
-  // 3. NinjaOne API v2 Config & Live Sync
+  // 3. NinjaOne API v2 Test, Save & Sync
+  document.getElementById('btnTestNinjaConfig')?.addEventListener('click', async () => {
+    const statusEl = document.getElementById('ninjaApiStatus');
+    const btn = document.getElementById('btnTestNinjaConfig');
+    btn.disabled = true;
+    statusEl.innerHTML = 'Testing NinjaOne API v2 connection...';
+    try {
+      const payload = collectNinjaFormPayload();
+      const resp = await fetch('/api/ninja/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await readJsonSafe(resp);
+      if (!resp.ok) throw new Error(data.error || `Connection test failed (HTTP ${resp.status})`);
+      const orgText = data.organizations?.length ? escapeHtml(data.organizations.join(', ')) : `${data.organizationCount} org(s)`;
+      const alertText = data.alertsAccessible
+        ? `Alerts OK (${data.activeAlertCount} active)`
+        : 'Alerts unavailable';
+      statusEl.innerHTML = `<div class="status-ok">
+        <strong>Connection successful!</strong> Org: <strong>${orgText}</strong> · Locations: <strong>${data.locationCount}</strong> · Devices sample: <strong>${data.sampleDeviceCount}</strong> · ${alertText}.
+        ${data.warnings?.length ? '<br/><small>' + escapeHtml(data.warnings.join(' | ')) + '</small>' : ''}
+      </div>`;
+      renderDiscoveredLocations(data.locations || []);
+    } catch (err) {
+      statusEl.innerHTML = `<div class="status-err">${escapeHtml(err.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   document.getElementById('btnSaveNinjaConfig')?.addEventListener('click', async () => {
     const statusEl = document.getElementById('ninjaApiStatus');
-    const payload = {
-      baseUrl: document.getElementById('ninjaApiBaseUrl').value.trim(),
-      scope: document.getElementById('ninjaApiScope').value.trim(),
-      clientId: document.getElementById('ninjaApiClientId').value.trim(),
-      clientSecret: document.getElementById('ninjaApiClientSecret').value.trim() || null
-    };
+    const payload = collectNinjaFormPayload();
     try {
       const resp = await fetch('/api/ninja/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const saved = await resp.json();
-      if (!resp.ok) throw new Error(saved.error || 'Failed to save config');
+      const saved = await readJsonSafe(resp);
+      if (!resp.ok) throw new Error(saved.error || `Failed to save config (HTTP ${resp.status})`);
       document.getElementById('ninjaApiClientSecret').value = '';
       populateNinjaConfig(saved);
-      statusEl.innerHTML = `<div class="status-ok">NinjaOne API settings saved locally on server.</div>`;
+      callbacks.onConfigSaved?.(saved);
+      const pollNote = saved.pollIntervalMinutes > 0
+        ? ` Auto-sync enabled every ${saved.pollIntervalMinutes} min.`
+        : ' Auto-sync is off (manual mode).';
+      statusEl.innerHTML = `<div class="status-ok">NinjaOne API settings saved locally on server.${pollNote}</div>`;
     } catch (err) {
       statusEl.innerHTML = `<div class="status-err">${escapeHtml(err.message)}</div>`;
     }
@@ -116,17 +187,24 @@ export function initImportModal(callbacks) {
 
   document.getElementById('btnSyncNinjaNow')?.addEventListener('click', async () => {
     const statusEl = document.getElementById('ninjaApiStatus');
-    statusEl.innerHTML = 'Connecting to NinjaOne API v2...';
+    const btn = document.getElementById('btnSyncNinjaNow');
+    btn.disabled = true;
+    statusEl.innerHTML = 'Syncing devices, locations & alerts from NinjaOne API v2...';
     try {
-      const resp = await fetch('/api/ninja/sync?mode=merge&autoPlace=true', { method: 'POST' });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || 'Sync failed');
+      const autoPlace = document.getElementById('ninjaAutoPlaceOnPoll')?.checked !== false;
+      const resp = await fetch(`/api/ninja/sync?mode=merge&autoPlace=${autoPlace}`, { method: 'POST' });
+      const data = await readJsonSafe(resp);
+      if (!resp.ok) throw new Error(data.error || `Sync failed (HTTP ${resp.status})`);
       statusEl.innerHTML = `<div class="status-ok">
-        <strong>Live NinjaOne sync succeeded!</strong> Added ${data.importedCount}, updated ${data.updatedCount} (Total: ${data.totalCount} devices).
+        <strong>Live NinjaOne sync succeeded!</strong> Added <strong>${data.importedCount}</strong>, updated <strong>${data.updatedCount}</strong> (Total: <strong>${data.totalCount}</strong> devices, <strong>${data.activeAlertCount || 0}</strong> active alerts${data.autoPlacedCount ? `, auto-placed <strong>${data.autoPlacedCount}</strong>` : ''}).
+        ${data.warnings?.length ? '<br/><small>' + escapeHtml(data.warnings.join(' | ')) + '</small>' : ''}
       </div>`;
+      renderDiscoveredLocations(data.discoveredLocations || []);
       await callbacks.onDataChanged();
     } catch (err) {
       statusEl.innerHTML = `<div class="status-err">${escapeHtml(err.message)}</div>`;
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -178,18 +256,67 @@ export function initImportModal(callbacks) {
     await callbacks.onDataChanged();
   });
 
-  return { populateNinjaConfig, open, close };
+  return { populateNinjaConfig, open, openTab, close };
 }
 
 export function populateNinjaConfig(cfg) {
   if (!cfg) return;
-  document.getElementById('ninjaApiBaseUrl').value = cfg.baseUrl || 'https://app.ninjarmm.com';
-  document.getElementById('ninjaApiScope').value = cfg.scope || 'monitoring';
-  document.getElementById('ninjaApiClientId').value = cfg.clientId || '';
+  const baseUrl = (cfg.baseUrl || 'https://app.ninjarmm.com').replace(/\/+$/, '');
+  const baseUrlEl = document.getElementById('ninjaApiBaseUrl');
+  const regionEl = document.getElementById('ninjaApiRegion');
+  if (baseUrlEl) baseUrlEl.value = baseUrl;
+  if (regionEl) regionEl.value = KNOWN_REGIONS.has(baseUrl) ? baseUrl : 'custom';
+
+  const scopeEl = document.getElementById('ninjaApiScope');
+  if (scopeEl) scopeEl.value = cfg.scope || 'monitoring';
+
+  const idEl = document.getElementById('ninjaApiClientId');
+  if (idEl) idEl.value = cfg.clientId || '';
+
+  const pollEl = document.getElementById('ninjaPollInterval');
+  if (pollEl) pollEl.value = String(cfg.pollIntervalMinutes || 0);
+
+  const alertsEl = document.getElementById('ninjaSyncAlerts');
+  if (alertsEl) alertsEl.checked = cfg.syncAlerts !== false;
+
+  const autoPlaceEl = document.getElementById('ninjaAutoPlaceOnPoll');
+  if (autoPlaceEl) autoPlaceEl.checked = cfg.autoPlaceOnPoll !== false;
+
   const hint = document.getElementById('ninjaSecretHint');
   if (hint) {
     hint.textContent = cfg.hasClientSecret ? '(saved on server)' : '(not set)';
   }
+
+  const metaEl = document.getElementById('ninjaLastSyncMeta');
+  if (metaEl) {
+    if (cfg.lastSyncError) {
+      metaEl.innerHTML = `<span style="color:#b91c1c;">Last sync error: ${escapeHtml(cfg.lastSyncError)}</span>`;
+    } else if (cfg.lastSyncedUtc) {
+      const dt = new Date(cfg.lastSyncedUtc);
+      metaEl.textContent = `Last synced: ${dt.toLocaleString()} · ${cfg.lastDeviceCount || 0} devices · ${cfg.lastAlertCount || 0} active alerts`;
+    } else {
+      metaEl.textContent = 'Not synced via API yet.';
+    }
+  }
+
+  renderDiscoveredLocations(cfg.discoveredLocations || []);
+}
+
+function renderDiscoveredLocations(locations) {
+  const wrap = document.getElementById('ninjaDiscoveredLocations');
+  if (!wrap) return;
+  if (!locations || !locations.length) {
+    wrap.innerHTML = '';
+    return;
+  }
+  wrap.innerHTML = `
+    <div style="margin-top:6px;">
+      <div class="muted" style="font-size:11.5px;font-weight:600;">Discovered NinjaOne Locations (enter these in Building Settings → <em>NinjaOne Location Match</em>):</div>
+      <div class="loc-chip-wrap">
+        ${locations.map(l => `<span class="loc-chip">${escapeHtml(l)}</span>`).join('')}
+      </div>
+    </div>
+  `;
 }
 
 function setupDropzone(zone, fileInput, browseBtn, onFile) {
@@ -220,4 +347,13 @@ function escapeHtml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+async function readJsonSafe(resp) {
+  const text = await resp.text();
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return { error: text.slice(0, 200) || `HTTP ${resp.status}` };
+  }
 }

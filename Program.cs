@@ -12,7 +12,11 @@ builder.Services.ConfigureHttpJsonOptions(opts =>
 });
 
 builder.Services.AddSingleton(sp => new DataStore(builder.Environment.ContentRootPath));
-builder.Services.AddHttpClient<NinjaApiClient>();
+builder.Services.AddHttpClient("NinjaOne", client => client.Timeout = TimeSpan.FromSeconds(45));
+builder.Services.AddSingleton<NinjaApiClient>();
+builder.Services.AddSingleton<EventHub>();
+builder.Services.AddSingleton<NinjaSyncCoordinator>();
+builder.Services.AddHostedService<NinjaPollingService>();
 
 var app = builder.Build();
 
@@ -35,6 +39,47 @@ app.MapPut("/api/campus", async (CampusData campus, DataStore ds) =>
 {
     var saved = await ds.SaveCampusAsync(campus);
     return Results.Ok(saved);
+});
+
+// Real-time Server-Sent Events (SSE) stream for live NinjaOne updates
+app.MapGet("/api/events", async (HttpContext ctx, EventHub hub) =>
+{
+    ctx.Response.Headers.ContentType = "text/event-stream";
+    ctx.Response.Headers.CacheControl = "no-cache";
+    ctx.Response.Headers["X-Accel-Buffering"] = "no";
+
+    var ct = ctx.RequestAborted;
+    var (id, reader) = hub.Subscribe();
+    try
+    {
+        await ctx.Response.WriteAsync("event: connected\ndata: {}\n\n", ct);
+        await ctx.Response.Body.FlushAsync(ct);
+
+        while (!ct.IsCancellationRequested)
+        {
+            using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pingCts.CancelAfter(TimeSpan.FromSeconds(25));
+            try
+            {
+                var (eventName, jsonData) = await reader.ReadAsync(pingCts.Token);
+                await ctx.Response.WriteAsync($"event: {eventName}\ndata: {jsonData}\n\n", ct);
+                await ctx.Response.Body.FlushAsync(ct);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                await ctx.Response.WriteAsync(": ping\n\n", ct);
+                await ctx.Response.Body.FlushAsync(ct);
+            }
+        }
+    }
+    catch (OperationCanceledException)
+    {
+        // Client disconnected cleanly.
+    }
+    finally
+    {
+        hub.Unsubscribe(id);
+    }
 });
 
 // NinjaOne CSV import (supports multipart file upload OR raw text/CSV body)
@@ -65,32 +110,102 @@ app.MapPost("/api/import/ad", async (HttpRequest req, DataStore ds) =>
     return Results.Ok(result);
 });
 
-// NinjaOne Live API v2 configuration & sync
+// NinjaOne Live API v2 configuration, diagnostics, status & sync
 app.MapGet("/api/ninja/config", async (DataStore ds) =>
 {
     var snap = await ds.GetSnapshotAsync();
     return Results.Ok(snap.NinjaConfig);
 });
 
-app.MapPut("/api/ninja/config", async (NinjaApiConfigDto dto, DataStore ds) =>
-{
-    var saved = await ds.SaveNinjaConfigAsync(dto);
-    return Results.Ok(saved);
-});
+app.MapGet("/api/ninja/status", async (NinjaSyncCoordinator coordinator) =>
+    Results.Ok(await coordinator.GetStatusAsync()));
 
-app.MapPost("/api/ninja/sync", async (HttpRequest req, DataStore ds, NinjaApiClient client, CancellationToken ct) =>
+app.MapPut("/api/ninja/config", async (NinjaApiConfigDto dto, DataStore ds, NinjaSyncCoordinator coordinator, EventHub events) =>
 {
-    bool replaceAll = req.Query["mode"].ToString().Equals("replace", StringComparison.OrdinalIgnoreCase);
-    bool autoPlace = !req.Query["autoPlace"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
     try
     {
-        var cfg = await ds.GetNinjaConfigInternalAsync();
-        var devices = await client.FetchDevicesAsync(cfg, ct);
-        var result = await ds.UpsertNinjaDevicesAsync(devices, replaceAll, autoPlace, ["NinjaOne API v2"], []);
-        await ds.UpdateNinjaSyncStampAsync(result.TotalCount);
+        var saved = await ds.SaveNinjaConfigAsync(dto);
+        coordinator.NotifyConfigChanged();
+        events.Publish("ninja-config", saved);
+        return Results.Ok(saved);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/ninja/test", async (HttpRequest req, DataStore ds, NinjaApiClient client, CancellationToken ct) =>
+{
+    try
+    {
+        var saved = await ds.GetNinjaConfigInternalAsync();
+        NinjaApiConfigDto? body = null;
+        if (req.ContentLength is > 0)
+        {
+            body = await req.ReadFromJsonAsync<NinjaApiConfigDto>(cancellationToken: ct);
+        }
+
+        NinjaApiConfig effective;
+        if (body == null)
+        {
+            effective = saved;
+        }
+        else
+        {
+            var requestedBase = NinjaApiClient.NormalizeAndValidateBaseUrl(body.BaseUrl);
+            var savedHost = NinjaApiClient.GetHostOrNull(saved.BaseUrl);
+            var requestedHost = NinjaApiClient.GetHostOrNull(requestedBase);
+            bool sameHost = savedHost != null && requestedHost != null && string.Equals(savedHost, requestedHost, StringComparison.OrdinalIgnoreCase);
+
+            var secret = !string.IsNullOrWhiteSpace(body.ClientSecret)
+                ? body.ClientSecret.Trim()
+                : (sameHost ? saved.ClientSecret : "");
+
+            effective = new NinjaApiConfig
+            {
+                BaseUrl = requestedBase,
+                ClientId = string.IsNullOrWhiteSpace(body.ClientId) ? (sameHost ? saved.ClientId : "") : body.ClientId.Trim(),
+                ClientSecret = secret,
+                Scope = string.IsNullOrWhiteSpace(body.Scope) ? "monitoring" : body.Scope.Trim()
+            };
+        }
+
+        var result = await client.TestConnectionAsync(effective, ct);
+        if (result.Ok && result.Locations.Count > 0)
+        {
+            // Only cache locations onto config when testing the saved host.
+            var savedHost = NinjaApiClient.GetHostOrNull(saved.BaseUrl);
+            var testedHost = NinjaApiClient.GetHostOrNull(result.BaseUrl);
+            if (savedHost != null && testedHost != null && string.Equals(savedHost, testedHost, StringComparison.OrdinalIgnoreCase))
+            {
+                await ds.SaveDiscoveredLocationsAsync(result.Locations);
+            }
+        }
         return Results.Ok(result);
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/ninja/sync", async (HttpRequest req, NinjaSyncCoordinator coordinator, CancellationToken ct) =>
+{
+    bool replaceAll = req.Query["mode"].ToString().Equals("replace", StringComparison.OrdinalIgnoreCase);
+    bool? autoPlace = req.Query.ContainsKey("autoPlace")
+        ? !req.Query["autoPlace"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase)
+        : null;
+    try
+    {
+        var result = await coordinator.SyncOnceAsync(replaceAll, autoPlace, "manual", ct);
+        return Results.Ok(result);
+    }
+    catch (NinjaSyncAlreadyRunningException ex)
+    {
+        return Results.Conflict(new { error = ex.Message });
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
     {
         return Results.BadRequest(new { error = ex.Message });
     }

@@ -232,8 +232,9 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
       const isGear = st.kind === 'printer' || st.kind === 'kiosk' || st.kind === 'av';
       const color =
         isGear ? '#7c3aed' :
-        resolved?.status === 'Online' ? '#16a34a' :
         resolved?.status === 'Offline' ? '#dc2626' :
+        resolved?.alertCount > 0 ? '#ea580c' :
+        resolved?.status === 'Online' ? '#16a34a' :
         resolved?.status === 'Stale' ? '#d97706' : '#64748b';
 
       const ring = boxAtLocalToGeoRing(building, st.x, st.y, 1.5, 0.85, st.rotationDeg || 0);

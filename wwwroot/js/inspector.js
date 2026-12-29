@@ -92,6 +92,30 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
   }
   const currentTargetVal = `${building.id}|${floor.id}`;
 
+  const alerts = resolved.alerts || [];
+  const rebootPill = resolved.needsReboot ? '<span class="pill pill-stale">Needs Reboot</span>' : '';
+  const maintPill = resolved.maintenanceStatus ? `<span class="pill pill-maint">${esc(resolved.maintenanceStatus.replace(/_/g, ' '))}</span>` : '';
+  const alertPill = alerts.length ? `<span class="pill pill-alert">${alerts.length} Alert${alerts.length === 1 ? '' : 's'}</span>` : '';
+
+  const baseUrl = (state.ninjaConfig?.baseUrl || '').replace(/\/+$/, '');
+  const ninjaLink = (ninja?.ninjaDeviceId && baseUrl)
+    ? `${baseUrl}/#/deviceDashboard/${encodeURIComponent(ninja.ninjaDeviceId)}/overview`
+    : '';
+
+  const alertsHtml = alerts.length ? `
+    <div class="insp-alert-box">
+      <div class="insp-alert-head">Active NinjaOne Alerts (${alerts.length})</div>
+      ${alerts.map(a => `
+        <div class="alert-item">
+          <div class="alert-item-title">
+            ${a.severity ? `<span class="alert-sev">${esc(a.severity)}</span>` : ''}
+            <span>${esc(a.conditionName || a.subject || a.sourceType || 'Alert')}</span>
+          </div>
+          ${a.message ? `<div class="alert-item-msg">${esc(a.message)}</div>` : ''}
+        </div>
+      `).join('')}
+    </div>` : '';
+
   container.innerHTML = `
     <div class="insp-card hero">
       <div class="insp-section-title">
@@ -116,7 +140,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
     <div class="insp-card">
       <div class="insp-section-title">
         <span>NinjaOne Workstation Data</span>
-        <span>${statusPill}</span>
+        <span class="insp-status-row">${statusPill}${alertPill}${rebootPill}${maintPill}</span>
       </div>
       <div class="field-stack">
         <div class="field-row-2">
@@ -137,6 +161,8 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
         </label>
       </div>
 
+      ${alertsHtml}
+
       ${ninja ? `
         <div class="kv-grid" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
           <div class="kv-key">Display Name</div><div class="kv-val">${esc(ninja.displayName || '—')}</div>
@@ -154,6 +180,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
           ${ninja.lastBootTime ? `<div class="kv-key">Last Boot</div><div class="kv-val">${esc(ninja.lastBootTime)}</div>` : ''}
         </div>
         ${diskHtml}
+        ${ninjaLink ? `<div style="margin-top:10px;"><a class="btn btn-secondary btn-sm" href="${esc(ninjaLink)}" target="_blank" rel="noopener noreferrer">Open in NinjaOne ↗</a></div>` : ''}
       ` : (st.hostname ? `<div class="muted" style="margin-top:8px;">Hostname <code>${esc(st.hostname)}</code> not found in imported NinjaOne devices yet.</div>` : '')}
     </div>
 
@@ -368,6 +395,10 @@ function renderWallInspector(container, titleEl, building, floor, wl, actions) {
 function renderBuildingInspector(container, titleEl, b, state, actions) {
   titleEl.textContent = 'Building & Floors';
   const sortedFloors = [...(b.floors || [])].sort((a, z) => z.level - a.level);
+  const locationOptions = [...new Set([
+    ...(state.ninjaConfig?.discoveredLocations || []),
+    ...(state.ninjaDevices || []).map(d => d.locationTag)
+  ].filter(Boolean))].sort((a, z) => a.localeCompare(z));
 
   container.innerHTML = `
     <div class="insp-card">
@@ -377,8 +408,11 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
           <label>Building Name <input id="inspBName" type="text" value="${esc(b.name)}" /></label>
           <label>Code <input id="inspBCode" type="text" value="${esc(b.code)}" /></label>
         </div>
-        <label>NinjaOne Location Match (exact CSV Location)
-          <input id="inspBNinjaLoc" type="text" value="${esc(b.ninjaLocation || '')}" placeholder="e.g. MainOffice, Annex" />
+        <label>NinjaOne Location Match (exact CSV / API Location)
+          <input id="inspBNinjaLoc" type="text" list="ninjaLocationsList" value="${esc(b.ninjaLocation || '')}" placeholder="e.g. MainOffice, Annex" />
+          <datalist id="ninjaLocationsList">
+            ${locationOptions.map(l => `<option value="${esc(l)}"></option>`).join('')}
+          </datalist>
         </label>
         <label>Address
           <div style="display:flex;gap:6px;">

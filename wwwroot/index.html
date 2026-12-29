@@ -45,6 +45,13 @@
           <button id="btnModeMap" class="mode-btn active" type="button">2.5D Map</button>
           <button id="btnModeEditor" class="mode-btn" type="button">Floor Plan Editor</button>
         </div>
+        <div class="live-sync-wrap">
+          <button id="liveSyncPill" class="live-pill off" type="button" title="Configure live NinjaOne sync">
+            <span class="live-dot"></span>
+            <span id="liveSyncText">Manual Sync</span>
+          </button>
+          <button id="btnQuickSync" class="btn btn-ghost btn-xs live-sync-btn" type="button" title="Sync NinjaOne now">↻</button>
+        </div>
         <button id="btnOpenImport" class="btn btn-secondary" type="button">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -300,14 +307,29 @@
         <!-- Tab 3: Live NinjaOne API v2 -->
         <div id="mtab-ninja-api" class="modal-pane">
           <div class="info-box">
-            <strong>Live NinjaOne API v2:</strong> In NinjaOne Administration → Apps → API, create an API Client (<code>Client Credentials</code> grant, <code>monitoring</code> scope). Credentials are saved locally in <code>data/ninja-config.json</code>.
+            <strong>Live NinjaOne API v2 Setup (Read-Only):</strong>
+            <ol class="setup-steps">
+              <li>In NinjaOne, open <strong>Administration → Apps → API → Client App IDs → Add</strong>.</li>
+              <li>Select <strong>API Services (machine-to-machine)</strong>, name it <code>CampusMap Live Sync</code>.</li>
+              <li>Check <strong>Monitoring</strong> scope only (read-only) and <strong>Client Credentials</strong> grant type.</li>
+              <li>Copy the <strong>Client ID</strong> and <strong>Client Secret</strong> below (saved locally in gitignored <code>data/ninja-config.json</code>).</li>
+            </ol>
           </div>
           <div class="form-grid">
+            <label>NinjaOne Region
+              <select id="ninjaApiRegion">
+                <option value="https://app.ninjarmm.com">North America – US (app.ninjarmm.com)</option>
+                <option value="https://us2.ninjarmm.com">North America – US2 (us2.ninjarmm.com)</option>
+                <option value="https://ca.ninjarmm.com">North America – Canada (ca.ninjarmm.com)</option>
+                <option value="https://eu.ninjarmm.com">Europe (eu.ninjarmm.com)</option>
+                <option value="https://oc.ninjarmm.com">Oceania / APAC (oc.ninjarmm.com)</option>
+                <option value="https://jp.ninjarmm.com">Japan (jp.ninjarmm.com)</option>
+                <option value="https://fed.ninjarmm.com">FedRAMP (fed.ninjarmm.com)</option>
+                <option value="custom">Custom URL</option>
+              </select>
+            </label>
             <label>NinjaOne Instance URL
               <input id="ninjaApiBaseUrl" type="text" placeholder="https://app.ninjarmm.com" />
-            </label>
-            <label>OAuth Scope
-              <input id="ninjaApiScope" type="text" placeholder="monitoring" />
             </label>
             <label>Client ID
               <input id="ninjaApiClientId" type="text" placeholder="Your NinjaOne Client ID" />
@@ -315,12 +337,32 @@
             <label>Client Secret <span id="ninjaSecretHint" class="muted"></span>
               <input id="ninjaApiClientSecret" type="password" placeholder="Leave blank to keep existing secret" />
             </label>
+            <label>OAuth Scope
+              <input id="ninjaApiScope" type="text" placeholder="monitoring" />
+            </label>
+            <label>Auto-Sync Interval (Live Map)
+              <select id="ninjaPollInterval">
+                <option value="0">Off (Manual sync only)</option>
+                <option value="1">Every 1 minute</option>
+                <option value="2">Every 2 minutes</option>
+                <option value="5">Every 5 minutes (Recommended)</option>
+                <option value="15">Every 15 minutes</option>
+                <option value="30">Every 30 minutes</option>
+              </select>
+            </label>
           </div>
+          <div class="form-row-inline">
+            <label class="radio-inline"><input id="ninjaSyncAlerts" type="checkbox" checked /> Pull active NinjaOne alerts onto map pins</label>
+            <label class="radio-inline"><input id="ninjaAutoPlaceOnPoll" type="checkbox" checked /> Auto-place new devices matching Building NinjaOne Location</label>
+          </div>
+          <div id="ninjaLastSyncMeta" class="ninja-last-sync"></div>
           <div class="modal-actions-row">
+            <button id="btnTestNinjaConfig" class="btn btn-secondary" type="button">Test Connection</button>
             <button id="btnSaveNinjaConfig" class="btn btn-secondary" type="button">Save API Settings</button>
-            <button id="btnSyncNinjaNow" class="btn btn-primary" type="button">Sync Devices from NinjaOne Now</button>
+            <button id="btnSyncNinjaNow" class="btn btn-primary" type="button">Sync Now</button>
           </div>
           <div id="ninjaApiStatus" class="import-status"></div>
+          <div id="ninjaDiscoveredLocations"></div>
         </div>
 
         <!-- Tab 4: Backup & Reset -->

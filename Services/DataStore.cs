@@ -338,13 +338,30 @@ public class DataStore
         try
         {
             var current = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
-            current.BaseUrl = string.IsNullOrWhiteSpace(incoming.BaseUrl) ? "https://app.ninjarmm.com" : incoming.BaseUrl.Trim().TrimEnd('/');
+            var normalizedBase = NinjaApiClient.NormalizeAndValidateBaseUrl(incoming.BaseUrl);
+            var oldHost = NinjaApiClient.GetHostOrNull(current.BaseUrl);
+            var newHost = NinjaApiClient.GetHostOrNull(normalizedBase);
+            bool hostChanged = oldHost != null && newHost != null && !string.Equals(oldHost, newHost, StringComparison.OrdinalIgnoreCase);
+
+            current.BaseUrl = normalizedBase;
             current.ClientId = incoming.ClientId?.Trim() ?? "";
             current.Scope = string.IsNullOrWhiteSpace(incoming.Scope) ? "monitoring" : incoming.Scope.Trim();
+            current.PollIntervalMinutes = Math.Clamp(incoming.PollIntervalMinutes, 0, 1440);
+            current.AutoPlaceOnPoll = incoming.AutoPlaceOnPoll;
+            current.SyncAlerts = incoming.SyncAlerts;
+
             if (!string.IsNullOrWhiteSpace(incoming.ClientSecret))
             {
                 current.ClientSecret = incoming.ClientSecret.Trim();
             }
+            else if (hostChanged)
+            {
+                // Never carry a saved secret over to a different host.
+                current.ClientSecret = "";
+                current.DiscoveredLocations = [];
+                current.LastSyncError = null;
+            }
+
             WriteJsonSync(_configPath, current);
             return ToSafeDto(current);
         }
@@ -356,12 +373,65 @@ public class DataStore
 
     public async Task UpdateNinjaSyncStampAsync(int deviceCount)
     {
+        await RecordNinjaSyncSuccessAsync(deviceCount, 0, []);
+    }
+
+    public async Task RecordNinjaSyncSuccessAsync(int deviceCount, int alertCount, List<string> locations)
+    {
         await _lock.WaitAsync();
         try
         {
             var current = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
-            current.LastSyncedUtc = DateTime.UtcNow;
+            var now = DateTime.UtcNow;
+            current.LastAttemptUtc = now;
+            current.LastSyncedUtc = now;
+            current.LastSyncError = null;
             current.LastDeviceCount = deviceCount;
+            current.LastAlertCount = alertCount;
+            if (locations != null && locations.Count > 0)
+            {
+                current.DiscoveredLocations = locations
+                    .Where(l => !string.IsNullOrWhiteSpace(l))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(l => l, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            WriteJsonSync(_configPath, current);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task RecordNinjaSyncErrorAsync(string error)
+    {
+        await _lock.WaitAsync();
+        try
+        {
+            var current = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
+            current.LastAttemptUtc = DateTime.UtcNow;
+            current.LastSyncError = error;
+            WriteJsonSync(_configPath, current);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task SaveDiscoveredLocationsAsync(List<string> locations)
+    {
+        if (locations == null || locations.Count == 0) return;
+        await _lock.WaitAsync();
+        try
+        {
+            var current = ReadJsonSync<NinjaApiConfig>(_configPath) ?? new NinjaApiConfig();
+            current.DiscoveredLocations = locations
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(l => l, StringComparer.OrdinalIgnoreCase)
+                .ToList();
             WriteJsonSync(_configPath, current);
         }
         finally
@@ -422,8 +492,15 @@ public class DataStore
         ClientId = c.ClientId,
         HasClientSecret = !string.IsNullOrWhiteSpace(c.ClientSecret),
         Scope = c.Scope,
+        PollIntervalMinutes = c.PollIntervalMinutes,
+        AutoPlaceOnPoll = c.AutoPlaceOnPoll,
+        SyncAlerts = c.SyncAlerts,
         LastSyncedUtc = c.LastSyncedUtc,
-        LastDeviceCount = c.LastDeviceCount
+        LastAttemptUtc = c.LastAttemptUtc,
+        LastSyncError = c.LastSyncError,
+        LastDeviceCount = c.LastDeviceCount,
+        LastAlertCount = c.LastAlertCount,
+        DiscoveredLocations = c.DiscoveredLocations ?? []
     };
 
     private static T? ReadJsonSync<T>(string path)

@@ -108,6 +108,18 @@ public class Accessory
     public string Notes { get; set; } = "";
 }
 
+public class NinjaAlert
+{
+    public string Uid { get; set; } = "";
+    public string Severity { get; set; } = "";
+    public string Priority { get; set; } = "";
+    public string SourceType { get; set; } = "";
+    public string ConditionName { get; set; } = "";
+    public string Subject { get; set; } = "";
+    public string Message { get; set; } = "";
+    public string CreatedAtIso { get; set; } = "";
+}
+
 public class NinjaDevice
 {
     public string Hostname { get; set; } = "";
@@ -115,13 +127,15 @@ public class NinjaDevice
     public string LastLoggedInUser { get; set; } = "";
     public string Status { get; set; } = "Unknown"; // Online | Offline | Stale | Unknown
     public string DeviceType { get; set; } = "Workstation"; // Windows Desktop | Windows Laptop | Apple iPad | Android | etc.
-    public string AgentType { get; set; } = "Agent"; // Agent | Mobile Device
+    public string AgentType { get; set; } = "Agent"; // Agent | Mobile Device | Network / Unmanaged
     public string Policy { get; set; } = "";
     public string Manufacturer { get; set; } = "";
     public string Model { get; set; } = "";
     public string SerialNumber { get; set; } = "";
     public string OsName { get; set; } = "";
     public string OsReleaseId { get; set; } = "";
+    public bool NeedsReboot { get; set; }
+    public string MaintenanceStatus { get; set; } = "";
     public string Domain { get; set; } = "";
     public string IpAddress { get; set; } = "";
     public string PublicIp { get; set; } = "";
@@ -137,6 +151,8 @@ public class NinjaDevice
     public string LastBootTime { get; set; } = "";
     public string OsInstallDate { get; set; } = "";
     public string NinjaDeviceId { get; set; } = "";
+    public List<NinjaAlert> Alerts { get; set; } = [];
+    public int AlertCount => Alerts?.Count ?? 0;
     public Dictionary<string, string> ExtraFields { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -161,8 +177,15 @@ public class NinjaApiConfig
     public string ClientId { get; set; } = "";
     public string ClientSecret { get; set; } = "";
     public string Scope { get; set; } = "monitoring";
+    public int PollIntervalMinutes { get; set; } = 0; // 0 = manual/off
+    public bool AutoPlaceOnPoll { get; set; } = true;
+    public bool SyncAlerts { get; set; } = true;
     public DateTime? LastSyncedUtc { get; set; }
+    public DateTime? LastAttemptUtc { get; set; }
+    public string? LastSyncError { get; set; }
     public int LastDeviceCount { get; set; }
+    public int LastAlertCount { get; set; }
+    public List<string> DiscoveredLocations { get; set; } = [];
 }
 
 public class NinjaApiConfigDto
@@ -172,8 +195,43 @@ public class NinjaApiConfigDto
     public bool HasClientSecret { get; set; }
     public string? ClientSecret { get; set; }
     public string Scope { get; set; } = "monitoring";
+    public int PollIntervalMinutes { get; set; } = 0;
+    public bool AutoPlaceOnPoll { get; set; } = true;
+    public bool SyncAlerts { get; set; } = true;
     public DateTime? LastSyncedUtc { get; set; }
+    public DateTime? LastAttemptUtc { get; set; }
+    public string? LastSyncError { get; set; }
     public int LastDeviceCount { get; set; }
+    public int LastAlertCount { get; set; }
+    public List<string> DiscoveredLocations { get; set; } = [];
+}
+
+public class NinjaTestResult
+{
+    public bool Ok { get; set; }
+    public string BaseUrl { get; set; } = "";
+    public string Scope { get; set; } = "";
+    public int OrganizationCount { get; set; }
+    public List<string> Organizations { get; set; } = [];
+    public int LocationCount { get; set; }
+    public List<string> Locations { get; set; } = [];
+    public int SampleDeviceCount { get; set; }
+    public bool AlertsAccessible { get; set; }
+    public int ActiveAlertCount { get; set; }
+    public List<string> Warnings { get; set; } = [];
+}
+
+public class NinjaSyncStatusDto
+{
+    public bool IsSyncing { get; set; }
+    public bool PollingEnabled { get; set; }
+    public int PollIntervalMinutes { get; set; }
+    public DateTime? LastSyncedUtc { get; set; }
+    public DateTime? LastAttemptUtc { get; set; }
+    public string? LastSyncError { get; set; }
+    public int LastDeviceCount { get; set; }
+    public int LastAlertCount { get; set; }
+    public List<string> DiscoveredLocations { get; set; } = [];
 }
 
 public class ImportResult
@@ -182,6 +240,8 @@ public class ImportResult
     public int UpdatedCount { get; set; }
     public int TotalCount { get; set; }
     public int AutoPlacedCount { get; set; }
+    public int ActiveAlertCount { get; set; }
+    public List<string> DiscoveredLocations { get; set; } = [];
     public List<string> DetectedColumns { get; set; } = [];
     public List<string> Warnings { get; set; } = [];
 }

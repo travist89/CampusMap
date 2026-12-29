@@ -425,10 +425,21 @@ export class MapViewController {
             resolved.status === 'Offline' ? 'pin-offline' :
             resolved.status === 'Stale' ? 'pin-stale' : 'pin-unlinked';
 
-          el.className = `map-pin ${statusClass}` + (selectedEntityId === st.id ? ' selected' : '');
+          const hasAlert = (resolved.alertCount || 0) > 0;
+          el.className = `map-pin ${statusClass}` + (hasAlert ? ' has-alert' : '') + (selectedEntityId === st.id ? ' selected' : '');
           const shortText = resolved.shortPinLabel || resolved.displayName || st.hostname || st.label;
-          el.innerHTML = `<span class="pin-dot"></span><span>${escapeHtml(shortText)}</span>`;
-          el.title = `${st.hostname || st.label}${resolved.displayName ? ' · ' + resolved.displayName : ''}${resolved.ninjaDevice?.model ? ' · ' + resolved.ninjaDevice.model : ''}`;
+          const alertBadge = hasAlert ? `<span class="pin-alert-badge" title="${resolved.alertCount} active NinjaOne alert(s)">!${resolved.alertCount}</span>` : '';
+          el.innerHTML = `<span class="pin-dot"></span><span>${escapeHtml(shortText)}</span>${alertBadge}`;
+          const tipParts = [
+            st.hostname || st.label,
+            resolved.displayName,
+            resolved.ninjaDevice?.model,
+            resolved.status,
+            resolved.needsReboot ? 'Needs Reboot' : '',
+            resolved.maintenanceStatus ? `Maintenance: ${resolved.maintenanceStatus}` : '',
+            hasAlert ? `${resolved.alertCount} alert(s): ${resolved.alerts.map(a => a.conditionName || a.subject || a.sourceType || a.message).filter(Boolean).slice(0, 2).join('; ')}` : ''
+          ].filter(Boolean);
+          el.title = tipParts.join(' · ');
           el.addEventListener('click', (ev) => {
             ev.stopPropagation();
             this.cb.onSelectStation(focusedBldg.id, floor.id, st.id);
