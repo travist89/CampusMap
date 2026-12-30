@@ -81,7 +81,9 @@ public class NinjaSyncCoordinator
         try
         {
             var cfg = await _store.GetNinjaConfigInternalAsync();
-            var autoPlace = autoPlaceOverride ?? cfg.AutoPlaceOnPoll;
+            // Do not auto-dump newly matched devices onto Floor 1 grids unless explicitly requested.
+            // New or relocated site devices stage cleanly in each site's virtual Unplaced Annex.
+            var autoPlace = autoPlaceOverride == true;
 
             var (devices, locations, alertCount, warnings) = await _client.FetchSyncPayloadAsync(cfg, ct);
 
@@ -90,7 +92,8 @@ public class NinjaSyncCoordinator
                 replaceAll,
                 autoPlace,
                 ["NinjaOne API v2"],
-                warnings);
+                warnings,
+                pruneMissingFromMap: replaceAll);
 
             result.ActiveAlertCount = alertCount;
             result.DiscoveredLocations = locations;
@@ -103,6 +106,9 @@ public class NinjaSyncCoordinator
                 syncedUtc = DateTime.UtcNow,
                 importedCount = result.ImportedCount,
                 updatedCount = result.UpdatedCount,
+                removedCount = result.RemovedCount,
+                removedFromMapCount = result.RemovedFromMapCount,
+                relocatedCount = result.RelocatedCount,
                 totalCount = result.TotalCount,
                 autoPlacedCount = result.AutoPlacedCount,
                 activeAlertCount = alertCount,
@@ -111,8 +117,8 @@ public class NinjaSyncCoordinator
             });
 
             _logger.LogInformation(
-                "NinjaOne sync ({Trigger}) completed: {Total} devices, {Alerts} active alerts, {Locations} locations.",
-                trigger, result.TotalCount, alertCount, locations.Count);
+                "NinjaOne sync ({Trigger}) completed: {Total} devices, {Removed} removed ({RemovedFromMap} from map), {Relocated} relocated, {Alerts} active alerts, {Locations} locations.",
+                trigger, result.TotalCount, result.RemovedCount, result.RemovedFromMapCount, result.RelocatedCount, alertCount, locations.Count);
 
             return result;
         }

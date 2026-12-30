@@ -69,7 +69,7 @@ export function initImportModal(callbacks) {
     clientSecret: document.getElementById('ninjaApiClientSecret').value.trim() || null,
     pollIntervalMinutes: Number(document.getElementById('ninjaPollInterval')?.value || 0),
     syncAlerts: document.getElementById('ninjaSyncAlerts')?.checked !== false,
-    autoPlaceOnPoll: document.getElementById('ninjaAutoPlaceOnPoll')?.checked !== false
+    autoPlaceOnPoll: false
   });
 
   // 1. NinjaOne CSV Import
@@ -79,7 +79,7 @@ export function initImportModal(callbacks) {
     document.getElementById('btnBrowseNinjaCsv'),
     async (file) => {
       const mode = document.querySelector('input[name="ninjaMode"]:checked')?.value || 'merge';
-      const autoPlace = document.getElementById('ninjaAutoPlace')?.checked !== false;
+      const autoPlace = document.getElementById('ninjaAutoPlace')?.checked === true;
       const statusEl = document.getElementById('ninjaCsvStatus');
       statusEl.innerHTML = 'Importing NinjaOne CSV...';
       try {
@@ -91,8 +91,13 @@ export function initImportModal(callbacks) {
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || 'Import failed');
+        const removedParts = [];
+        if (data.removedCount) removedParts.push(`removed <strong>${data.removedCount}</strong> deleted`);
+        if (data.removedFromMapCount) removedParts.push(`removed <strong>${data.removedFromMapCount}</strong> from map`);
+        if (data.relocatedCount) removedParts.push(`relocated <strong>${data.relocatedCount}</strong>`);
+        const removedText = removedParts.length ? `, ${removedParts.join(', ')}` : '';
         statusEl.innerHTML = `<div class="status-ok">
-          <strong>NinjaOne import complete!</strong> Added <strong>${data.importedCount}</strong>, updated <strong>${data.updatedCount}</strong> (Total: <strong>${data.totalCount}</strong> devices${data.autoPlacedCount ? `, auto-placed <strong>${data.autoPlacedCount}</strong> workstations onto matching buildings` : ''}).
+          <strong>NinjaOne import complete!</strong> Added <strong>${data.importedCount}</strong>, updated <strong>${data.updatedCount}</strong>${removedText} (Total: <strong>${data.totalCount}</strong> devices${data.autoPlacedCount ? `, auto-placed <strong>${data.autoPlacedCount}</strong> workstations onto matching buildings` : ''}).
           ${data.warnings?.length ? '<br/><small>' + escapeHtml(data.warnings.join(' | ')) + '</small>' : ''}
         </div>`;
         await callbacks.onDataChanged();
@@ -191,12 +196,16 @@ export function initImportModal(callbacks) {
     btn.disabled = true;
     statusEl.innerHTML = 'Syncing devices, locations & alerts from NinjaOne API v2...';
     try {
-      const autoPlace = document.getElementById('ninjaAutoPlaceOnPoll')?.checked !== false;
-      const resp = await fetch(`/api/ninja/sync?mode=merge&autoPlace=${autoPlace}`, { method: 'POST' });
+      const resp = await fetch('/api/ninja/sync', { method: 'POST' });
       const data = await readJsonSafe(resp);
       if (!resp.ok) throw new Error(data.error || `Sync failed (HTTP ${resp.status})`);
+      const removedParts = [];
+      if (data.removedCount) removedParts.push(`removed <strong>${data.removedCount}</strong> deleted`);
+      if (data.removedFromMapCount) removedParts.push(`removed <strong>${data.removedFromMapCount}</strong> from map`);
+      if (data.relocatedCount) removedParts.push(`relocated <strong>${data.relocatedCount}</strong>`);
+      const removedText = removedParts.length ? `, ${removedParts.join(', ')}` : '';
       statusEl.innerHTML = `<div class="status-ok">
-        <strong>Live NinjaOne sync succeeded!</strong> Added <strong>${data.importedCount}</strong>, updated <strong>${data.updatedCount}</strong> (Total: <strong>${data.totalCount}</strong> devices, <strong>${data.activeAlertCount || 0}</strong> active alerts${data.autoPlacedCount ? `, auto-placed <strong>${data.autoPlacedCount}</strong>` : ''}).
+        <strong>Live NinjaOne sync succeeded!</strong> Added <strong>${data.importedCount}</strong>, updated <strong>${data.updatedCount}</strong>${removedText} (Total: <strong>${data.totalCount}</strong> devices, <strong>${data.activeAlertCount || 0}</strong> active alerts${data.autoPlacedCount ? `, auto-placed <strong>${data.autoPlacedCount}</strong>` : ''}).
         ${data.warnings?.length ? '<br/><small>' + escapeHtml(data.warnings.join(' | ')) + '</small>' : ''}
       </div>`;
       renderDiscoveredLocations(data.discoveredLocations || []);

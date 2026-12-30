@@ -14,7 +14,7 @@
 param(
     [string]$ServerUrl = "http://localhost:5150",
     [ValidateSet("merge", "replace")]
-    [string]$Mode = "merge"
+    [string]$Mode = "replace"
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,4 +22,4 @@ $uri = "$($ServerUrl.TrimEnd('/'))/api/ninja/sync?mode=$Mode"
 Write-Host "Triggering NinjaOne API sync at $uri ..." -ForegroundColor Cyan
 
 $resp = Invoke-RestMethod -Uri $uri -Method Post
-Write-Host "NinjaOne sync succeeded: Imported=$($resp.importedCount), Updated=$($resp.updatedCount), Total=$($resp.totalCount)" -ForegroundColor Green
+Write-Host "NinjaOne sync succeeded: Imported=$($resp.importedCount), Updated=$($resp.updatedCount), Removed=$($resp.removedCount), RemovedFromMap=$($resp.removedFromMapCount), Relocated=$($resp.relocatedCount), Total=$($resp.totalCount)" -ForegroundColor Green

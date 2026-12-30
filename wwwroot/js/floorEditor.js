@@ -786,6 +786,7 @@ export class FloorEditorController {
       const hPx = Math.max(14, 0.85 * this.scale);
 
       const isGear = st.kind === 'printer' || st.kind === 'kiosk' || st.kind === 'av';
+      const isExtIp = !isGear && !!resolved.isExternalPublicIp;
       const borderCol =
         isGear ? '#7c3aed' :
         resolved.status === 'Online' ? '#16a34a' :
@@ -795,12 +796,17 @@ export class FloorEditorController {
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(((st.rotationDeg || 0) * Math.PI) / 180);
-      ctx.fillStyle = isSel ? '#dbeafe' : '#ffffff';
-      ctx.strokeStyle = isSel ? '#2563eb' : borderCol;
-      ctx.lineWidth = isSel ? 3 : 2;
+      if (isExtIp && !isSel) {
+        ctx.shadowColor = 'rgba(192, 38, 211, 0.5)';
+        ctx.shadowBlur = 7;
+      }
+      ctx.fillStyle = isSel ? '#dbeafe' : (isExtIp ? '#fdf4ff' : '#ffffff');
+      ctx.strokeStyle = isSel ? '#2563eb' : (isExtIp ? '#c026d3' : borderCol);
+      ctx.lineWidth = isSel ? 3 : (isExtIp ? 2.5 : 2);
       roundRect(ctx, -wPx / 2, -hPx / 2, wPx, hPx, 5);
       ctx.fill();
       ctx.stroke();
+      ctx.shadowBlur = 0;
 
       // Status dot
       ctx.fillStyle = borderCol;
@@ -809,11 +815,22 @@ export class FloorEditorController {
       ctx.fill();
 
       // Subtle disk warning pip on right corner if disk >= 90%
-      if (resolved.ninjaDevice?.diskUsagePct >= 90) {
+      const hasDiskWarn = resolved.ninjaDevice?.diskUsagePct >= 90;
+      if (hasDiskWarn) {
         ctx.fillStyle = '#dc2626';
         ctx.beginPath();
         ctx.arc(wPx / 2 - 5, -hPx / 2 + 4, 2.8, 0, Math.PI * 2);
         ctx.fill();
+      }
+      // External public IP pip on bottom-right corner
+      if (isExtIp) {
+        ctx.fillStyle = '#c026d3';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(wPx / 2 - 5, hasDiskWarn ? hPx / 2 - 4 : hPx / 2 - 4, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
       }
       ctx.restore();
 

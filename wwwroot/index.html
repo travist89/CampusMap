@@ -116,7 +116,27 @@
           <div class="map-controls">
             <div class="ctrl-group">
               <button id="btnToggle3D" class="ctrl-btn active" type="button" title="Toggle 2.5D tilted perspective">2.5D Tilt</button>
+              <button id="btnFilterExtIp" class="ctrl-btn ext-filter" type="button" title="Highlight workstations using a public IP that does not belong to your organization">Ext IP Only</button>
             </div>
+          </div>
+
+          <!-- On-Map Floor Up/Down Stepper (Multi-Floor Buildings) -->
+          <div id="mapFloorStepper" class="map-floor-stepper hidden" aria-label="Floor navigation">
+            <button id="btnFloorUp" class="floor-step-btn" type="button" title="Go up one floor (PageUp)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
+                <polyline points="18 15 12 9 6 15" />
+              </svg>
+            </button>
+            <div id="mapFloorLevels" class="floor-step-levels"></div>
+            <button id="btnFloorDown" class="floor-step-btn" type="button" title="Go down one floor (PageDown)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </button>
+            <div class="floor-step-divider"></div>
+            <button id="btnToggleAllFloorIcons" class="floor-all-btn active" type="button" title="Show workstation icons from all floors simultaneously">
+              All
+            </button>
           </div>
 
           <!-- Add Building Placement Banner -->
@@ -166,6 +186,7 @@
             <span class="legend-item"><i class="dot dot-online"></i>Online</span>
             <span class="legend-item"><i class="dot dot-offline"></i>Offline</span>
             <span class="legend-item"><i class="dot dot-stale"></i>Stale (&gt;30d)</span>
+            <span class="legend-item"><i class="dot dot-ext-ip"></i>External IP</span>
             <span class="legend-item"><i class="dot dot-unlinked"></i>Unlinked</span>
           </div>
         </section>
@@ -176,6 +197,10 @@
             <div class="editor-context">
               <select id="editorBuildingSelect" class="select-sm"></select>
               <select id="editorFloorSelect" class="select-sm"></select>
+              <div class="editor-floor-step-group">
+                <button id="btnEditorFloorDown" class="btn btn-ghost btn-xs" type="button" title="Go down one floor">▼</button>
+                <button id="btnEditorFloorUp" class="btn btn-ghost btn-xs" type="button" title="Go up one floor">▲</button>
+              </div>
               <button id="btnEditorAddFloor" class="btn btn-ghost btn-xs" type="button" title="Add a new story/level">+ Floor</button>
             </div>
 
@@ -224,6 +249,12 @@
               <label>Offset Y <input id="tracingOffsetY" type="range" min="-25" max="25" step="0.25" value="0" /></label>
               <label>Rotate <input id="tracingRotate" type="range" min="-180" max="180" step="1" value="0" /></label>
             </div>
+          </div>
+
+          <!-- Unplaced PCs for Active Site (Quick Drag onto Floor Plan) -->
+          <div id="editorUnplacedBar" class="editor-unplaced-bar hidden">
+            <span id="editorUnplacedTitle" class="editor-unplaced-title">Unplaced PCs:</span>
+            <div id="editorUnplacedChips" class="editor-unplaced-chips"></div>
           </div>
 
           <div class="editor-canvas-wrap">
@@ -285,8 +316,8 @@
             <label class="radio-inline"><input type="radio" name="ninjaMode" value="replace" /> Replace entire NinjaOne list</label>
           </div>
           <label class="check-inline">
-            <input id="ninjaAutoPlace" type="checkbox" checked />
-            Auto-place newly matched workstations into their building by NinjaOne <code>Location</code>
+            <input id="ninjaAutoPlace" type="checkbox" />
+            Bulk-place newly matched workstations directly onto Floor 1 grid (leave unchecked to stage in each site's Unplaced Annex)
           </label>
           <div id="ninjaCsvStatus" class="import-status"></div>
         </div>
@@ -358,7 +389,9 @@
           </div>
           <div class="form-row-inline">
             <label class="radio-inline"><input id="ninjaSyncAlerts" type="checkbox" checked /> Pull active NinjaOne alerts onto map pins</label>
-            <label class="radio-inline"><input id="ninjaAutoPlaceOnPoll" type="checkbox" checked /> Auto-place new devices matching Building NinjaOne Location</label>
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:2px;">
+            New and relocated NinjaOne devices automatically stage in their site's <strong>Unplaced Annex</strong> (or <strong>Unassigned</strong> if not mapped to a building).
           </div>
           <div id="ninjaLastSyncMeta" class="ninja-last-sync"></div>
           <div class="modal-actions-row">

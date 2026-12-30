@@ -6,6 +6,7 @@ public class CampusData
     public GeoPoint DefaultCenter { get; set; } = new(-104.9903, 39.7392);
     public double DefaultZoom { get; set; } = 13.7;
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+    public List<string> KnownPublicIps { get; set; } = [];
     public List<Building> Buildings { get; set; } = [];
 }
 
@@ -17,6 +18,7 @@ public class Building
     public string Name { get; set; } = "New Building";
     public string Code { get; set; } = "BLDG";
     public string NinjaLocation { get; set; } = ""; // Matches NinjaOne CSV "Location" column (e.g. HQ, Annex)
+    public string PublicIp { get; set; } = ""; // Known public WAN IP(s), comma/space separated
     public string Address { get; set; } = "";
     public string Department { get; set; } = "";
     public string Color { get; set; } = "#2563eb";
@@ -238,6 +240,9 @@ public class ImportResult
 {
     public int ImportedCount { get; set; }
     public int UpdatedCount { get; set; }
+    public int RemovedCount { get; set; }
+    public int RemovedFromMapCount { get; set; }
+    public int RelocatedCount { get; set; }
     public int TotalCount { get; set; }
     public int AutoPlacedCount { get; set; }
     public int ActiveAlertCount { get; set; }

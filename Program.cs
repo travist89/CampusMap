@@ -96,14 +96,14 @@ app.MapGet("/api/events", async (HttpContext ctx, EventHub hub, IHostApplication
 app.MapPost("/api/import/ninja-csv", async (HttpRequest req, DataStore ds) =>
 {
     bool replaceAll = req.Query["mode"].ToString().Equals("replace", StringComparison.OrdinalIgnoreCase);
-    bool autoPlace = !req.Query["autoPlace"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase);
+    bool autoPlace = req.Query["autoPlace"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
 
     string csvText = await ReadUploadedTextAsync(req);
     if (string.IsNullOrWhiteSpace(csvText))
         return Results.BadRequest(new { error = "Empty CSV upload." });
 
     var (devices, headers, warnings) = CsvParser.ParseNinjaCsv(csvText);
-    var result = await ds.UpsertNinjaDevicesAsync(devices, replaceAll, autoPlace, headers, warnings);
+    var result = await ds.UpsertNinjaDevicesAsync(devices, replaceAll, autoPlace, headers, warnings, pruneMissingFromMap: replaceAll);
     return Results.Ok(result);
 });
 
@@ -202,10 +202,8 @@ app.MapPost("/api/ninja/test", async (HttpRequest req, DataStore ds, NinjaApiCli
 
 app.MapPost("/api/ninja/sync", async (HttpRequest req, NinjaSyncCoordinator coordinator, CancellationToken ct) =>
 {
-    bool replaceAll = req.Query["mode"].ToString().Equals("replace", StringComparison.OrdinalIgnoreCase);
-    bool? autoPlace = req.Query.ContainsKey("autoPlace")
-        ? !req.Query["autoPlace"].ToString().Equals("false", StringComparison.OrdinalIgnoreCase)
-        : null;
+    bool replaceAll = !req.Query["mode"].ToString().Equals("merge", StringComparison.OrdinalIgnoreCase);
+    bool? autoPlace = req.Query["autoPlace"].ToString().Equals("true", StringComparison.OrdinalIgnoreCase);
     try
     {
         var result = await coordinator.SyncOnceAsync(replaceAll, autoPlace, "manual", ct);

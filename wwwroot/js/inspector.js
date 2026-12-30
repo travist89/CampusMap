@@ -23,7 +23,7 @@ export function renderInspector(container, titleEl, state, ctx, actions) {
   if (!building) return;
 
   if (selection.type === 'building') {
-    if (building.isVirtualStaleAnnex) {
+    if (building.isVirtualAnnex || building.isVirtualStaleAnnex) {
       const parentB = (state.campus.buildings || []).find(b => b.id === building.parentBuildingId);
       if (parentB) renderBuildingInspector(container, titleEl, parentB, state, actions);
       return;
@@ -38,6 +38,11 @@ export function renderInspector(container, titleEl, state, ctx, actions) {
   if (selection.type === 'station') {
     const station = (floor.stations || []).find(s => s.id === selection.id);
     if (!station) return;
+
+    if (building.isVirtualUnplacedAnnex && station._unplacedRef) {
+      renderUnplacedSiteDeviceInspector(container, titleEl, building, station, state, actions);
+      return;
+    }
 
     if (building.isVirtualStaleAnnex && station._staleRef) {
       if (station._staleRef.kind === 'placed') {
@@ -70,6 +75,176 @@ export function renderInspector(container, titleEl, state, ctx, actions) {
   }
 }
 
+function renderPublicIpCallout(resolved, actions) {
+  if (!resolved?.isExternalPublicIp || !resolved.publicIp) return '';
+  const entries = actions.getKnownPublicIpEntries ? actions.getKnownPublicIpEntries() : [];
+  const knownSummary = entries.length
+    ? entries.map(e => `<code>${esc(e.ip)}</code>${e.owners?.length ? ` (${esc(e.owners.join(', '))})` : ''}`).join(', ')
+    : 'none configured';
+  return `
+    <div class="insp-ext-ip-banner">
+      <strong>External Public IP Detected</strong><br/>
+      <code>${esc(resolved.publicIp)}</code> does not match any known organization WAN IP (${knownSummary}).
+      <div class="insp-ext-ip-actions">
+        <button class="btn btn-secondary btn-xs" type="button" data-trust-ip="${esc(resolved.publicIp)}">+ Trust this IP</button>
+      </div>
+    </div>`;
+}
+
+function renderPublicIpKvRow(ninja, resolved) {
+  if (!ninja?.publicIp) return '';
+  const tag = resolved?.isExternalPublicIp
+    ? '<span class="pill pill-ext-ip">External</span>'
+    : (resolved?.publicIpOwner ? `<span class="pill pill-ip-site">${esc(resolved.publicIpOwner)}</span>` : '');
+  return `<div class="kv-key">Public IP</div><div class="kv-val mono" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;"><span>${esc(ninja.publicIp)}</span>${tag}<button class="btn btn-ghost btn-xs" data-copy-pubip="${esc(ninja.publicIp)}" type="button" style="padding:1px 5px;">Copy</button></div>`;
+}
+
+function bindPublicIpActions(container, actions) {
+  container.querySelectorAll('[data-trust-ip]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ip = btn.dataset.trustIp;
+      if (ip) actions.trustPublicIp?.(ip);
+    });
+  });
+  container.querySelectorAll('[data-copy-pubip]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ip = btn.dataset.copyPubip;
+      if (ip) {
+        navigator.clipboard?.writeText(ip);
+        actions.toast?.(`Copied Public IP ${ip}`);
+      }
+    });
+  });
+}
+
+function renderUnplacedSiteDeviceInspector(container, titleEl, annexBldg, vst, state, actions) {
+  const resolved = actions.resolveStation(vst);
+  const ninja = resolved.ninjaDevice;
+  const ad = resolved.adUser;
+  const parentB = (state.campus.buildings || []).find(b => b.id === vst._unplacedRef?.parentBuildingId);
+  const sortedFloors = parentB ? [...(parentB.floors || [])].sort((a, z) => a.level - z.level) : [];
+  const roleBadge = ninja?.deviceType || 'Workstation';
+  const statusPill =
+    resolved.status === 'Online' ? '<span class="pill pill-online">● Online</span>' :
+    resolved.status === 'Offline' ? '<span class="pill pill-offline">● Offline</span>' :
+    '<span class="pill pill-neutral">Unknown</span>';
+  const alerts = resolved.alerts || [];
+  const extIpPill = resolved.isExternalPublicIp ? '<span class="pill pill-ext-ip">External IP</span>' : '';
+  const rebootPill = resolved.needsReboot ? '<span class="pill pill-stale">Needs Reboot</span>' : '';
+  const maintPill = resolved.maintenanceStatus ? `<span class="pill pill-maint">${esc(resolved.maintenanceStatus.replace(/_/g, ' '))}</span>` : '';
+  const alertPill = alerts.length ? `<span class="pill pill-alert">${alerts.length} Alert${alerts.length === 1 ? '' : 's'}</span>` : '';
+
+  titleEl.innerHTML = `<span>${esc(roleBadge)}</span> <span class="pill pill-live">Unplaced</span>`;
+
+  const initials = getInitials(resolved.displayName || vst.hostname || vst.label);
+  const osText = [
+    (ninja?.osName || '').replace(/^Microsoft\s+/i, '').replace(/\s+Edition$/i, ''),
+    ninja?.osReleaseId
+  ].filter(Boolean).join(' ');
+  const diskPct = ninja?.diskUsagePct;
+  const diskClass = diskPct >= 92 ? 'crit' : diskPct >= 80 ? 'warn' : '';
+  const diskHtml = ninja?.diskSummary ? `
+    <div class="disk-bar-wrap">
+      <div class="card-row"><span class="kv-key">Storage</span><span class="kv-val">${esc(ninja.diskSummary)}</span></div>
+      ${diskPct != null ? `<div class="disk-bar-track"><div class="disk-bar-fill ${diskClass}" style="width:${Math.min(100, diskPct)}%"></div></div>` : ''}
+    </div>` : '';
+  const baseUrl = (state.ninjaConfig?.baseUrl || '').replace(/\/+$/, '');
+  const ninjaLink = (ninja?.ninjaDeviceId && baseUrl)
+    ? `${baseUrl}/#/deviceDashboard/${encodeURIComponent(ninja.ninjaDeviceId)}/overview`
+    : '';
+  const alertsHtml = alerts.length ? `
+    <div class="insp-alert-box">
+      <div class="insp-alert-head">Active NinjaOne Alerts (${alerts.length})</div>
+      ${alerts.map(a => `
+        <div class="alert-item">
+          <div class="alert-item-title">
+            ${a.severity ? `<span class="alert-sev">${esc(a.severity)}</span>` : ''}
+            <span>${esc(a.conditionName || a.subject || a.sourceType || 'Alert')}</span>
+          </div>
+          ${a.message ? `<div class="alert-item-msg">${esc(a.message)}</div>` : ''}
+        </div>
+      `).join('')}
+    </div>` : '';
+
+  const extIpBanner = renderPublicIpCallout(resolved, actions);
+  container.innerHTML = `
+    <div class="insp-unplaced-banner">
+      <strong>Unplaced PC — ${esc(parentB?.name || annexBldg.parentBuildingName || 'Site')}</strong><br/>
+      Assigned to <strong>${esc(ninja?.locationTag || parentB?.ninjaLocation || 'this site')}</strong> in NinjaOne, but not placed on a floor plan yet.
+      Choose a floor below to place it inside the building.
+    </div>
+    ${extIpBanner}
+
+    <div class="insp-card hero">
+      <div class="insp-section-title">
+        <span>Assigned Person</span>
+        ${resolved.sourceLabel ? `<span class="pill pill-live">${esc(resolved.sourceLabel)}</span>` : ''}
+      </div>
+      <div class="user-hero">
+        <div class="avatar">${esc(initials)}</div>
+        <div>
+          <div class="user-name">${esc(resolved.displayName || vst.hostname)}</div>
+          <div class="user-role">${esc([resolved.title, resolved.department].filter(Boolean).join(' · ') || (ninja?.lastLoggedInUser ? 'Last Login: ' + ninja.lastLoggedInUser : 'No AD profile matched'))}</div>
+        </div>
+      </div>
+      <div class="user-contact">
+        ${ad?.email ? `<a href="mailto:${esc(ad.email)}">${esc(ad.email)}</a>` : ''}
+        ${resolved.phone ? `<span>📞 ${esc(resolved.phone)}${resolved.extension ? ' x' + esc(resolved.extension) : ''}</span>` : (resolved.extension ? `<span>📞 Ext. ${esc(resolved.extension)}</span>` : '')}
+      </div>
+    </div>
+
+    ${parentB && sortedFloors.length ? `
+    <div class="insp-card">
+      <div class="insp-section-title"><span>Place on Floor Plan</span></div>
+      <div class="field-stack">
+        <label>Target Floor
+          <select id="inspPlaceFloorSelect">
+            ${sortedFloors.map(f => `<option value="${esc(f.id)}">${esc(f.shortLabel)} — ${esc(f.name)}</option>`).join('')}
+          </select>
+        </label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnPlaceAndEditSite" class="btn btn-primary btn-sm" type="button" style="flex:1;">Place &amp; Drag in Editor</button>
+          <button id="btnPlaceOnFloorSite" class="btn btn-secondary btn-sm" type="button">Place on Floor</button>
+        </div>
+      </div>
+    </div>` : ''}
+
+    <div class="insp-card">
+      <div class="insp-section-title">
+        <span>NinjaOne Workstation Data</span>
+        <span class="insp-status-row">${statusPill}${extIpPill}${alertPill}${rebootPill}${maintPill}</span>
+      </div>
+      ${alertsHtml}
+      <div class="kv-grid" style="${alertsHtml ? 'margin-top:10px;padding-top:8px;border-top:1px solid var(--border);' : ''}">
+        <div class="kv-key">Hostname</div><div class="kv-val mono">${esc(vst.hostname || '—')}</div>
+        <div class="kv-key">Display Name</div><div class="kv-val">${esc(ninja?.displayName || '—')}</div>
+        <div class="kv-key">Last Login</div><div class="kv-val mono">${esc(ninja?.lastLoggedInUser || '—')}</div>
+        <div class="kv-key">Ninja Location</div><div class="kv-val">${esc(ninja?.locationTag || '—')}</div>
+        <div class="kv-key">Make / Model</div><div class="kv-val">${esc([ninja?.manufacturer, ninja?.model].filter(Boolean).join(' ') || '—')}</div>
+        <div class="kv-key">Serial / Tag</div><div class="kv-val mono">${esc(ninja?.serialNumber || '—')}</div>
+        <div class="kv-key">IPv4 Address</div><div class="kv-val mono">${esc(ninja?.ipAddress || '—')}</div>
+        ${renderPublicIpKvRow(ninja, resolved)}
+        ${ninja?.macAddress ? `<div class="kv-key">MAC</div><div class="kv-val mono">${esc(ninja.macAddress)}</div>` : ''}
+        <div class="kv-key">OS</div><div class="kv-val">${esc(osText || '—')}</div>
+        <div class="kv-key">CPU / RAM</div><div class="kv-val">${esc([ninja?.cpu, ninja?.ramGb].filter(Boolean).join(' · ') || '—')}</div>
+        <div class="kv-key">Last Online</div><div class="kv-val">${esc(ninja?.lastContact || '—')}</div>
+      </div>
+      ${diskHtml}
+      ${ninjaLink ? `<div style="margin-top:10px;"><a class="btn btn-secondary btn-sm" href="${esc(ninjaLink)}" target="_blank" rel="noopener noreferrer">Open in NinjaOne ↗</a></div>` : ''}
+    </div>
+  `;
+
+  bindPublicIpActions(container, actions);
+  container.querySelector('#btnPlaceAndEditSite')?.addEventListener('click', () => {
+    const floorId = container.querySelector('#inspPlaceFloorSelect')?.value || sortedFloors[0]?.id;
+    actions.placeUnplacedSiteDevice?.(parentB.id, floorId, vst._unplacedRef.hostname, { openEditor: true });
+  });
+  container.querySelector('#btnPlaceOnFloorSite')?.addEventListener('click', () => {
+    const floorId = container.querySelector('#inspPlaceFloorSelect')?.value || sortedFloors[0]?.id;
+    actions.placeUnplacedSiteDevice?.(parentB.id, floorId, vst._unplacedRef.hostname, { openEditor: false });
+  });
+}
+
 function renderUnplacedStaleInspector(container, titleEl, annexBldg, vst, state, actions) {
   const resolved = actions.resolveStation(vst);
   const ninja = resolved.ninjaDevice;
@@ -95,12 +270,15 @@ function renderUnplacedStaleInspector(container, titleEl, annexBldg, vst, state,
     ? `${baseUrl}/#/deviceDashboard/${encodeURIComponent(ninja.ninjaDeviceId)}/overview`
     : '';
 
+  const extIpPill = resolved.isExternalPublicIp ? '<span class="pill pill-ext-ip">External IP</span>' : '';
+  const extIpBanner = renderPublicIpCallout(resolved, actions);
   container.innerHTML = `
     <div class="insp-stale-banner">
       <strong>Unplaced Stale (&gt;30d Offline) Device</strong><br/>
       Matched to <strong>${esc(parentB?.name || annexBldg.parentBuildingName || 'this site')}</strong> via NinjaOne location tag.
       It is held in this virtual annex so it doesn't clutter the real floor plan until it comes back online.
     </div>
+    ${extIpBanner}
 
     <div class="insp-card hero">
       <div class="insp-section-title">
@@ -123,7 +301,7 @@ function renderUnplacedStaleInspector(container, titleEl, annexBldg, vst, state,
     <div class="insp-card">
       <div class="insp-section-title">
         <span>NinjaOne Workstation Data</span>
-        <span class="pill pill-stale">● Stale (&gt;30d)</span>
+        <span class="insp-status-row"><span class="pill pill-stale">● Stale (&gt;30d)</span>${extIpPill}</span>
       </div>
       <div class="kv-grid">
         <div class="kv-key">Hostname</div><div class="kv-val mono">${esc(vst.hostname || '—')}</div>
@@ -133,6 +311,7 @@ function renderUnplacedStaleInspector(container, titleEl, annexBldg, vst, state,
         <div class="kv-key">Make / Model</div><div class="kv-val">${esc([ninja?.manufacturer, ninja?.model].filter(Boolean).join(' ') || '—')}</div>
         <div class="kv-key">Serial / Tag</div><div class="kv-val mono">${esc(ninja?.serialNumber || '—')}</div>
         <div class="kv-key">IPv4 Address</div><div class="kv-val mono">${esc(ninja?.ipAddress || '—')}</div>
+        ${renderPublicIpKvRow(ninja, resolved)}
         ${ninja?.macAddress ? `<div class="kv-key">MAC</div><div class="kv-val mono">${esc(ninja.macAddress)}</div>` : ''}
         <div class="kv-key">OS</div><div class="kv-val">${esc(osText || '—')}</div>
         <div class="kv-key">CPU / RAM</div><div class="kv-val">${esc([ninja?.cpu, ninja?.ramGb].filter(Boolean).join(' · ') || '—')}</div>
@@ -148,6 +327,7 @@ function renderUnplacedStaleInspector(container, titleEl, annexBldg, vst, state,
       </div>` : ''}
   `;
 
+  bindPublicIpActions(container, actions);
   container.querySelector('#btnPlaceUnplacedStale')?.addEventListener('click', () => {
     actions.placeUnplacedStaleDevice?.(parentB.id, vst._staleRef.hostname);
   });
@@ -206,6 +386,8 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
   const currentTargetVal = `${building.id}|${floor.id}`;
 
   const alerts = resolved.alerts || [];
+  const extIpPill = resolved.isExternalPublicIp ? '<span class="pill pill-ext-ip">External IP</span>' : '';
+  const extIpBanner = renderPublicIpCallout(resolved, actions);
   const rebootPill = resolved.needsReboot ? '<span class="pill pill-stale">Needs Reboot</span>' : '';
   const maintPill = resolved.maintenanceStatus ? `<span class="pill pill-maint">${esc(resolved.maintenanceStatus.replace(/_/g, ' '))}</span>` : '';
   const alertPill = alerts.length ? `<span class="pill pill-alert">${alerts.length} Alert${alerts.length === 1 ? '' : 's'}</span>` : '';
@@ -229,7 +411,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
       `).join('')}
     </div>` : '';
 
-  container.innerHTML = `${bannerHtml}
+  container.innerHTML = `${bannerHtml}${extIpBanner}
     <div class="insp-card hero">
       <div class="insp-section-title">
         <span>Assigned Person</span>
@@ -253,7 +435,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
     <div class="insp-card">
       <div class="insp-section-title">
         <span>NinjaOne Workstation Data</span>
-        <span class="insp-status-row">${statusPill}${alertPill}${rebootPill}${maintPill}</span>
+        <span class="insp-status-row">${statusPill}${extIpPill}${alertPill}${rebootPill}${maintPill}</span>
       </div>
       <div class="field-stack">
         <div class="field-row-2">
@@ -284,7 +466,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
           <div class="kv-key">Make / Model</div><div class="kv-val">${esc([ninja.manufacturer, ninja.model].filter(Boolean).join(' ') || '—')}</div>
           <div class="kv-key">Serial / Tag</div><div class="kv-val mono">${esc(ninja.serialNumber || '—')}</div>
           <div class="kv-key">IPv4 Address</div><div class="kv-val mono">${esc(ninja.ipAddress || '—')} ${ninja.ipAddress ? `<button class="btn btn-ghost btn-xs" id="btnCopyIp" type="button" style="padding:1px 5px;margin-left:4px;">Copy</button>` : ''}</div>
-          ${ninja.publicIp ? `<div class="kv-key">Public IP</div><div class="kv-val mono">${esc(ninja.publicIp)}</div>` : ''}
+          ${renderPublicIpKvRow(ninja, resolved)}
           ${ninja.macAddress ? `<div class="kv-key">MAC</div><div class="kv-val mono">${esc(ninja.macAddress)}</div>` : ''}
           <div class="kv-key">OS</div><div class="kv-val">${esc(osText || '—')}</div>
           <div class="kv-key">CPU / RAM</div><div class="kv-val">${esc([ninja.cpu, ninja.ramGb].filter(Boolean).join(' · ') || '—')}</div>
@@ -387,6 +569,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
     }
   });
 
+  bindPublicIpActions(container, actions);
   container.querySelector('#btnCopyIp')?.addEventListener('click', () => {
     navigator.clipboard?.writeText(ninja.ipAddress);
     actions.toast(`Copied IP ${ninja.ipAddress}`);
@@ -430,7 +613,7 @@ function renderStationInspector(container, titleEl, building, floor, st, state, 
     floor.stations = floor.stations.filter(x => x.id !== st.id);
     actions.clearSelection();
     actions.onMutate();
-    actions.toast('Removed workstation from floor (moved back to Unassigned)');
+    actions.toast('Removed workstation from floor');
   });
 }
 
@@ -522,6 +705,29 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
     ...(state.ninjaDevices || []).map(d => d.locationTag)
   ].filter(Boolean))].sort((a, z) => a.localeCompare(z));
 
+  const ipCounts = new Map();
+  const siteKey = (b.ninjaLocation || b.code || '').trim().toLowerCase();
+  for (const d of state.ninjaDevices || []) {
+    const ip = String(d.publicIp || '').trim();
+    if (!ip) continue;
+    const prev = ipCounts.get(ip) || { ip, total: 0, siteHits: 0 };
+    prev.total++;
+    if (siteKey && String(d.locationTag || '').trim().toLowerCase() === siteKey) prev.siteHits++;
+    ipCounts.set(ip, prev);
+  }
+  const publicIpSuggestions = [...ipCounts.values()]
+    .sort((a, z) => (z.siteHits - a.siteHits) || (z.total - a.total) || a.ip.localeCompare(z.ip))
+    .slice(0, 15);
+  const knownEntries = actions.getKnownPublicIpEntries ? actions.getKnownPublicIpEntries() : [];
+  const knownChipsHtml = knownEntries.length
+    ? knownEntries.map(e => `
+        <span class="known-ip-chip">
+          <span class="mono">${esc(e.ip)}</span>
+          ${e.owners?.length ? `<span class="known-ip-owner">${esc(e.owners.join(', '))}</span>` : ''}
+          ${!e.isBuildingOwned && e.isExtraOrgIp ? `<button type="button" class="known-ip-remove" data-untrust-ip="${esc(e.ip)}" title="Remove trusted IP">✕</button>` : ''}
+        </span>`).join('')
+    : '<span class="muted">No known public IPs configured yet.</span>';
+
   container.innerHTML = `
     <div class="insp-card">
       <div class="insp-section-title"><span>Facility Profile</span></div>
@@ -534,6 +740,12 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
           <input id="inspBNinjaLoc" type="text" list="ninjaLocationsList" value="${esc(b.ninjaLocation || '')}" placeholder="e.g. MainOffice, Annex" />
           <datalist id="ninjaLocationsList">
             ${locationOptions.map(l => `<option value="${esc(l)}"></option>`).join('')}
+          </datalist>
+        </label>
+        <label>Public WAN IP(s) <span class="muted">(comma-separated if failover)</span>
+          <input id="inspBPublicIp" type="text" list="bldgPublicIpList" value="${esc(b.publicIp || '')}" placeholder="e.g. 203.0.113.10" />
+          <datalist id="bldgPublicIpList">
+            ${publicIpSuggestions.map(s => `<option value="${esc(s.ip)}">${s.siteHits ? `${s.siteHits} at ${esc(b.code || b.name)} · ` : ''}${s.total} device(s)</option>`).join('')}
           </datalist>
         </label>
         <label>Address
@@ -553,6 +765,13 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
         </div>
         <label>Notes <textarea id="inspBNotes">${esc(b.notes)}</textarea></label>
       </div>
+    </div>
+
+    <div class="insp-card">
+      <div class="insp-section-title">
+        <span>Organization Known Public IPs (${knownEntries.length})</span>
+      </div>
+      <div class="known-ip-list">${knownChipsHtml}</div>
     </div>
 
     <div class="insp-card">
@@ -591,7 +810,14 @@ function renderBuildingInspector(container, titleEl, b, state, actions) {
   bindVal('inspBName', v => b.name = v.trim() || 'Building');
   bindVal('inspBCode', v => b.code = v.trim() || 'BLDG');
   bindVal('inspBNinjaLoc', v => b.ninjaLocation = v.trim());
+  bindVal('inspBPublicIp', v => b.publicIp = v.trim());
   bindVal('inspBAddr', v => b.address = v.trim());
+  container.querySelectorAll('[data-untrust-ip]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const ip = btn.dataset.untrustIp;
+      if (ip) actions.untrustPublicIp?.(ip);
+    });
+  });
   bindVal('inspBDept', v => b.department = v.trim());
   bindVal('inspBW', v => b.widthMeters = Math.max(8, Number(v) || 24));
   bindVal('inspBD', v => b.depthMeters = Math.max(8, Number(v) || 18));

@@ -42,8 +42,8 @@ public class NinjaPollingService : BackgroundService
                     try
                     {
                         await _coordinator.SyncOnceAsync(
-                            replaceAll: false,
-                            autoPlaceOverride: cfg.AutoPlaceOnPoll,
+                            replaceAll: true,
+                            autoPlaceOverride: false,
                             trigger: "poll",
                             ct: stoppingToken);
                     }

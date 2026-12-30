@@ -110,7 +110,9 @@ export function buildBuildingsShellGeoJson(buildingsOrCampus, focusedBuildingId)
     const ring = localPolygonToGeoRing(b, getBuildingFootprintLocal(b));
     const storyCount = Math.max(1, (b.floors || []).length);
     const isVirtualStaleAnnex = !!b.isVirtualStaleAnnex;
-    const totalHeight = isVirtualStaleAnnex ? 2.6 : storyCount * (b.floorHeightMeters || 3.8);
+    const isVirtualUnplacedAnnex = !!b.isVirtualUnplacedAnnex;
+    const isVirtualAnnex = !!b.isVirtualAnnex || isVirtualStaleAnnex || isVirtualUnplacedAnnex;
+    const totalHeight = isVirtualAnnex ? 2.6 : storyCount * (b.floorHeightMeters || 3.8);
     const isFocused = b.id === focusedBuildingId;
 
     features.push({
@@ -123,7 +125,9 @@ export function buildBuildingsShellGeoJson(buildingsOrCampus, focusedBuildingId)
         height: isFocused ? 0.12 : totalHeight,
         base: 0,
         isFocused,
-        isVirtualStaleAnnex
+        isVirtualAnnex,
+        isVirtualStaleAnnex,
+        isVirtualUnplacedAnnex
       },
       geometry: {
         type: 'Polygon',
@@ -158,7 +162,9 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
 
   const footprintRing = localPolygonToGeoRing(building, getBuildingFootprintLocal(building));
   const isStaleAnnex = !!building.isVirtualStaleAnnex;
+  const isUnplacedAnnex = !!building.isVirtualUnplacedAnnex;
   const filterStation = typeof options?.filterStation === 'function' ? options.filterStation : null;
+  const extIpOnly = !!options?.extIpOnly;
 
   floorsToRender.forEach((floor, idx) => {
     const isActive = floor.id === activeFloorId;
@@ -172,7 +178,7 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
         shortLabel: floor.shortLabel || `L${floor.level}`,
         base: baseElev,
         height: slabTop,
-        color: isActive ? (isStaleAnnex ? '#fffbeb' : '#f8fafc') : '#cbd5e1',
+        color: isActive ? (isStaleAnnex ? '#fffbeb' : isUnplacedAnnex ? '#f0f9ff' : '#f8fafc') : '#cbd5e1',
         opacity: isActive ? 0.96 : 0.72
       },
       geometry: { type: 'Polygon', coordinates: [footprintRing] }
@@ -238,7 +244,10 @@ export function buildInteriorGeoJson(building, activeFloorId, stackMode, resolve
       const resolved = resolveStationFn ? resolveStationFn(st) : null;
       if (filterStation && !filterStation(st, resolved)) continue;
       const isGear = st.kind === 'printer' || st.kind === 'kiosk' || st.kind === 'av';
+      const isExtIp = !isGear && !!resolved?.isExternalPublicIp;
       const color =
+        extIpOnly && !isExtIp ? '#cbd5e1' :
+        isExtIp ? '#c026d3' :
         isGear ? '#7c3aed' :
         resolved?.status === 'Offline' ? '#dc2626' :
         resolved?.alertCount > 0 ? '#ea580c' :

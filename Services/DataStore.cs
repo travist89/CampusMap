@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using CampusMap.Models;
@@ -87,6 +88,7 @@ public class DataStore
     public async Task<CampusData> SaveCampusAsync(CampusData campus)
     {
         ArgumentNullException.ThrowIfNull(campus);
+        campus.KnownPublicIps ??= [];
         campus.Buildings ??= [];
 
         await _lock.WaitAsync();
@@ -119,17 +121,43 @@ public class DataStore
         bool replaceAll,
         bool autoPlaceByLocation,
         List<string> headers,
-        List<string> warnings)
+        List<string> warnings,
+        bool pruneMissingFromMap = false)
     {
         await _lock.WaitAsync();
         try
         {
-            var existing = replaceAll ? [] : (ReadJsonSync<List<NinjaDevice>>(_ninjaPath) ?? []);
-            var map = new Dictionary<string, NinjaDevice>(StringComparer.OrdinalIgnoreCase);
-            foreach (var d in existing)
+            var existing = ReadJsonSync<List<NinjaDevice>>(_ninjaPath) ?? [];
+            var resultWarnings = warnings != null ? new List<string>(warnings) : [];
+
+            if (replaceAll && incoming.Count == 0 && existing.Count > 0)
             {
-                var key = MakeDeviceKey(d);
-                if (!string.IsNullOrWhiteSpace(key)) map[key] = d;
+                resultWarnings.Add("Sync returned 0 devices; skipped removing existing devices to protect your map.");
+                return new ImportResult
+                {
+                    ImportedCount = 0,
+                    UpdatedCount = 0,
+                    RemovedCount = 0,
+                    RemovedFromMapCount = 0,
+                    TotalCount = existing.Count,
+                    AutoPlacedCount = 0,
+                    DetectedColumns = headers,
+                    Warnings = resultWarnings
+                };
+            }
+
+            var existingKeys = new HashSet<string>(
+                existing.Select(MakeDeviceKey).Where(k => !string.IsNullOrWhiteSpace(k)),
+                StringComparer.OrdinalIgnoreCase);
+
+            var map = new Dictionary<string, NinjaDevice>(StringComparer.OrdinalIgnoreCase);
+            if (!replaceAll)
+            {
+                foreach (var d in existing)
+                {
+                    var key = MakeDeviceKey(d);
+                    if (!string.IsNullOrWhiteSpace(key)) map[key] = d;
+                }
             }
 
             int imported = 0, updated = 0;
@@ -137,10 +165,12 @@ public class DataStore
             {
                 var key = MakeDeviceKey(dev);
                 if (string.IsNullOrWhiteSpace(key)) continue;
-                if (map.ContainsKey(key)) updated++;
+                if (existingKeys.Contains(key)) updated++;
                 else imported++;
                 map[key] = dev;
             }
+
+            int removedCount = replaceAll ? existingKeys.Count(k => !map.ContainsKey(k)) : 0;
 
             var merged = map.Values
                 .OrderBy(d => d.LocationTag, StringComparer.OrdinalIgnoreCase)
@@ -149,23 +179,55 @@ public class DataStore
 
             WriteJsonSync(_ninjaPath, merged);
 
+            int removedFromMap = 0;
+            int relocatedCount = 0;
             int autoPlaced = 0;
-            if (autoPlaceByLocation)
+            if (pruneMissingFromMap || autoPlaceByLocation || merged.Count > 0)
             {
                 var campus = ReadJsonSync<CampusData>(_campusPath) ?? CreateDefaultCampus();
-                autoPlaced = AutoPlaceDevicesByLocation(campus, merged, clearExisting: replaceAll);
-                campus.UpdatedAtUtc = DateTime.UtcNow;
-                WriteJsonSync(_campusPath, campus);
+                if (pruneMissingFromMap)
+                {
+                    var activeHosts = new HashSet<string>(map.Keys, StringComparer.OrdinalIgnoreCase);
+                    removedFromMap = PruneDeletedNinjaStations(campus, activeHosts, existingKeys);
+                }
+                if (merged.Count > 0)
+                {
+                    relocatedCount = ReconcileMovedNinjaStations(campus, map);
+                }
+                if (autoPlaceByLocation)
+                {
+                    autoPlaced = AutoPlaceDevicesByLocation(campus, merged, clearExisting: false);
+                }
+                if (removedFromMap > 0 || relocatedCount > 0 || autoPlaced > 0)
+                {
+                    if (File.Exists(_campusPath) && new FileInfo(_campusPath).Length > 2)
+                    {
+                        try
+                        {
+                            File.Copy(_campusPath, _campusPath + ".bak", overwrite: true);
+                        }
+                        catch
+                        {
+                            // Best-effort rolling backup; never block saving campus.json.
+                        }
+                    }
+
+                    campus.UpdatedAtUtc = DateTime.UtcNow;
+                    WriteJsonSync(_campusPath, campus);
+                }
             }
 
             return new ImportResult
             {
                 ImportedCount = imported,
                 UpdatedCount = updated,
+                RemovedCount = removedCount,
+                RemovedFromMapCount = removedFromMap,
+                RelocatedCount = relocatedCount,
                 TotalCount = merged.Count,
                 AutoPlacedCount = autoPlaced,
                 DetectedColumns = headers,
-                Warnings = warnings
+                Warnings = resultWarnings
             };
         }
         finally
@@ -174,10 +236,99 @@ public class DataStore
         }
     }
 
+    private static string NormalizeHostKey(string? host)
+    {
+        var trimmed = host?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(trimmed)) return "";
+        if (trimmed.Contains('.') && !IPAddress.TryParse(trimmed, out _))
+        {
+            return trimmed.Split('.')[0];
+        }
+        return trimmed;
+    }
+
     private static string MakeDeviceKey(NinjaDevice d)
     {
-        // Merge devices by normalized hostname (case-insensitive).
-        return d.Hostname?.Trim() ?? "";
+        // Merge devices by normalized hostname (case-insensitive, FQDN stripped).
+        return NormalizeHostKey(d.Hostname);
+    }
+
+    private static bool IsSharedNonNinjaGear(string? kind)
+    {
+        if (string.IsNullOrWhiteSpace(kind)) return false;
+        return kind.Equals("printer", StringComparison.OrdinalIgnoreCase)
+            || kind.Equals("kiosk", StringComparison.OrdinalIgnoreCase)
+            || kind.Equals("av", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static int PruneDeletedNinjaStations(
+        CampusData campus,
+        HashSet<string> activeHosts,
+        HashSet<string> previousNinjaHosts)
+    {
+        int removed = 0;
+        foreach (var b in campus.Buildings ?? [])
+        {
+            foreach (var f in b.Floors ?? [])
+            {
+                if (f.Stations == null || f.Stations.Count == 0) continue;
+                int before = f.Stations.Count;
+                f.Stations.RemoveAll(st =>
+                {
+                    var key = NormalizeHostKey(st.Hostname);
+                    if (string.IsNullOrEmpty(key)) return false;
+                    if (activeHosts.Contains(key)) return false;
+                    // Keep non-Ninja shared gear (printers/kiosks/AV) unless it was previously tracked in NinjaOne.
+                    if (IsSharedNonNinjaGear(st.Kind) && !previousNinjaHosts.Contains(key)) return false;
+                    return true;
+                });
+                removed += before - f.Stations.Count;
+            }
+        }
+        return removed;
+    }
+
+    public static bool MatchesBuildingLocation(Building b, string? locationTag)
+    {
+        var tag = locationTag?.Trim() ?? "";
+        if (string.IsNullOrEmpty(tag)) return false;
+        var expected = !string.IsNullOrWhiteSpace(b.NinjaLocation)
+            ? b.NinjaLocation.Trim()
+            : (b.Code?.Trim() ?? "");
+        return !string.IsNullOrEmpty(expected)
+            && tag.Equals(expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static int ReconcileMovedNinjaStations(
+        CampusData campus,
+        Dictionary<string, NinjaDevice> activeByHost)
+    {
+        int relocated = 0;
+        foreach (var b in campus.Buildings ?? [])
+        {
+            var expected = !string.IsNullOrWhiteSpace(b.NinjaLocation)
+                ? b.NinjaLocation.Trim()
+                : (b.Code?.Trim() ?? "");
+            if (string.IsNullOrEmpty(expected)) continue;
+
+            foreach (var f in b.Floors ?? [])
+            {
+                if (f.Stations == null || f.Stations.Count == 0) continue;
+                int before = f.Stations.Count;
+                f.Stations.RemoveAll(st =>
+                {
+                    var key = NormalizeHostKey(st.Hostname);
+                    if (string.IsNullOrEmpty(key)) return false;
+                    if (!activeByHost.TryGetValue(key, out var dev)) return false;
+                    var devLoc = (dev.LocationTag ?? "").Trim();
+                    // Guard against empty location from a transient /v2/locations API failure.
+                    if (string.IsNullOrWhiteSpace(devLoc)) return false;
+                    return !MatchesBuildingLocation(b, devLoc);
+                });
+                relocated += before - f.Stations.Count;
+            }
+        }
+        return relocated;
     }
 
     public static int AutoPlaceDevicesByLocation(CampusData campus, List<NinjaDevice> devices, bool clearExisting)
@@ -197,8 +348,9 @@ public class DataStore
             {
                 foreach (var st in f.Stations)
                 {
-                    if (!string.IsNullOrWhiteSpace(st.Hostname))
-                        placedHosts.Add(st.Hostname.Trim());
+                    var hk = NormalizeHostKey(st.Hostname);
+                    if (!string.IsNullOrEmpty(hk))
+                        placedHosts.Add(hk);
                 }
             }
         }
@@ -217,10 +369,11 @@ public class DataStore
         var staleHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var dev in devices)
         {
-            if (!string.IsNullOrWhiteSpace(dev.Hostname) &&
+            var hk = NormalizeHostKey(dev.Hostname);
+            if (!string.IsNullOrEmpty(hk) &&
                 string.Equals(dev.Status, "Stale", StringComparison.OrdinalIgnoreCase))
             {
-                staleHosts.Add(dev.Hostname.Trim());
+                staleHosts.Add(hk);
             }
         }
 
@@ -228,8 +381,9 @@ public class DataStore
         var toPlaceByBldg = new Dictionary<string, List<NinjaDevice>>();
         foreach (var dev in devices)
         {
-            if (string.IsNullOrWhiteSpace(dev.Hostname)) continue;
-            if (placedHosts.Contains(dev.Hostname)) continue;
+            var hk = NormalizeHostKey(dev.Hostname);
+            if (string.IsNullOrEmpty(hk)) continue;
+            if (placedHosts.Contains(hk)) continue;
             if (string.Equals(dev.Status, "Stale", StringComparison.OrdinalIgnoreCase)) continue;
 
             // Only auto-place Agent workstations (Desktops, Laptops, Servers) whose Location maps to a building.
@@ -245,7 +399,7 @@ public class DataStore
                 toPlaceByBldg[targetBldg.Id] = list;
             }
             list.Add(dev);
-            placedHosts.Add(dev.Hostname);
+            placedHosts.Add(hk);
         }
 
         int totalPlaced = 0;
@@ -264,7 +418,7 @@ public class DataStore
 
             double usableW = Math.Max(8, b.WidthMeters - 4.0);
             double usableD = Math.Max(6, b.DepthMeters - 4.0);
-            int existingCount = floor.Stations.Count(s => string.IsNullOrWhiteSpace(s.Hostname) || !staleHosts.Contains(s.Hostname.Trim()));
+            int existingCount = floor.Stations.Count(s => { var hk = NormalizeHostKey(s.Hostname); return string.IsNullOrEmpty(hk) || !staleHosts.Contains(hk); });
             int totalSlots = existingCount + ordered.Count;
 
             int cols = Math.Max(2, (int)Math.Ceiling(Math.Sqrt(totalSlots * (usableW / usableD))));
